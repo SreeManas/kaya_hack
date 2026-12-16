@@ -593,9 +593,6 @@ def test_bm25_failed_transaction_preserves_prior_index_and_missing_raises(
         [_bundle("col-tx", "doc-1", 1, [("c-new", 0, "Replacement failed text")])]
     )
 
-    real_partial_collector = __import__("intelligence.bm25_index", fromlist=["_collect_partial_pages"])
-    del real_partial_collector
-
     def _boom_tokenize(text: str) -> list[str]:
         raise RuntimeError("Simulated tokenization crash mid-transaction")
 
@@ -621,3 +618,321 @@ def test_bm25_failed_transaction_preserves_prior_index_and_missing_raises(
 
     with pytest.raises(CorruptBM25IndexError):
         BM25CollectionIndex.load(config, "col-tx")
+
+
+def test_bm25_build_atomic_activation_and_failure_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import intelligence.bm25_index as bm25_mod
+
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    _seed_collection(
+        repo,
+        "col-act",
+        [_bundle("col-act", "doc-1", 1, [("c-base", 0, "Baseline active covenant threshold")])],
+    )
+    reader = SqliteCollectionReader("col-act", config=config.core)
+    with BM25CollectionIndex.build_from_reader(reader, config) as baseline:
+        baseline_fp = baseline.corpus_fingerprint
+
+    # Update corpus in repository; any failed rebuild must preserve the active baseline index.
+    repo.replace_page_bundles(
+        [_bundle("col-act", "doc-1", 1, [("c-new", 0, "Replacement active liquidity limit")])]
+    )
+    bm25_dir = collection_bm25_index_dir(config, "col-act")
+
+    # 1. Staged database validation failure (PRAGMA integrity_check / metadata tamper caught pre-activation).
+    real_validate = bm25_mod._validate_staged_bm25_db
+
+    def _corrupt_before_validate(
+        staging_path: Path,
+        *,
+        expected_collection_id: str,
+    ) -> None:
+        conn = sqlite3.connect(staging_path)
+        try:
+            conn.execute("UPDATE bm25_state SET unit_count = 999 WHERE id = 1")
+            conn.commit()
+        finally:
+            conn.close()
+        real_validate(staging_path, expected_collection_id=expected_collection_id)
+
+    monkeypatch.setattr(bm25_mod, "_validate_staged_bm25_db", _corrupt_before_validate)
+    with pytest.raises(CorruptBM25IndexError):
+        BM25CollectionIndex.build_from_reader(reader, config)
+    monkeypatch.undo()
+
+    assert [p.name for p in bm25_dir.glob(".staging_bm25_*")] == []
+    with BM25CollectionIndex.load(config, "col-act") as survived_1:
+        assert survived_1.corpus_fingerprint == baseline_fp
+        assert [h.chunk_id for h in survived_1.search("Baseline", top_k=5)] == ["c-base"]
+
+    # 1b. Binary corruption caught by staged PRAGMA integrity_check before activation.
+    def _corrupt_bytes_before_validate(
+        staging_path: Path,
+        *,
+        expected_collection_id: str,
+    ) -> None:
+        staging_path.write_bytes(b"corrupt-sqlite-bytes-0000")
+        real_validate(staging_path, expected_collection_id=expected_collection_id)
+
+    monkeypatch.setattr(bm25_mod, "_validate_staged_bm25_db", _corrupt_bytes_before_validate)
+    with pytest.raises(CorruptBM25IndexError):
+        BM25CollectionIndex.build_from_reader(reader, config)
+    monkeypatch.undo()
+
+    assert [p.name for p in bm25_dir.glob(".staging_bm25_*")] == []
+    with BM25CollectionIndex.load(config, "col-act") as survived_1b:
+        assert survived_1b.corpus_fingerprint == baseline_fp
+        assert [h.chunk_id for h in survived_1b.search("Baseline", top_k=5)] == ["c-base"]
+
+    # 2. Failure immediately before activation (post-validation, pre-replace).
+    def _fail_pre_activation(
+        staging_path: Path,
+        final_db_path: Path,
+        target_dir: Path,
+    ) -> None:
+        raise RuntimeError("Simulated pre-activation failure")
+
+    monkeypatch.setattr(bm25_mod, "_activate_staged_bm25_db", _fail_pre_activation)
+    with pytest.raises(RuntimeError, match="Simulated pre-activation failure"):
+        BM25CollectionIndex.update_from_reader(reader, config, force_rebuild=True)
+    monkeypatch.undo()
+
+    assert [p.name for p in bm25_dir.glob(".staging_bm25_*")] == []
+    with BM25CollectionIndex.load(config, "col-act") as survived_2:
+        assert survived_2.corpus_fingerprint == baseline_fp
+        assert [h.chunk_id for h in survived_2.search("Baseline", top_k=5)] == ["c-base"]
+
+    # 3. Activation failure inside os.replace.
+    def _fail_os_replace(src: Path, dst: Path) -> None:
+        raise OSError("Simulated atomic rename failure")
+
+    monkeypatch.setattr(bm25_mod.os, "replace", _fail_os_replace)
+    with pytest.raises(OSError, match="Simulated atomic rename failure"):
+        BM25CollectionIndex.build_from_reader(reader, config)
+    monkeypatch.undo()
+
+    assert [p.name for p in bm25_dir.glob(".staging_bm25_*")] == []
+    with BM25CollectionIndex.load(config, "col-act") as survived_3:
+        assert survived_3.corpus_fingerprint == baseline_fp
+        assert [h.chunk_id for h in survived_3.search("Baseline", top_k=5)] == ["c-base"]
+
+    # 4. Successful validated activation swaps atomically and leaves no staging leftovers.
+    with BM25CollectionIndex.build_from_reader(reader, config) as activated:
+        assert activated.unit_count == 1
+        assert [h.chunk_id for h in activated.search("Replacement", top_k=5)] == ["c-new"]
+        assert activated.search("Baseline", top_k=5) == ()
+
+    assert [p.name for p in bm25_dir.glob(".staging_bm25_*")] == []
+    with BM25CollectionIndex.load(config, "col-act") as reloaded:
+        assert [h.chunk_id for h in reloaded.search("Replacement", top_k=5)] == ["c-new"]
+
+
+def test_bm25_bounded_memory_multi_batch_incremental_update_and_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import intelligence.bm25_index as bm25_mod
+
+    # Guard against regression back to collection-sized Python tracking structures.
+    assert not hasattr(bm25_mod, "_collect_partial_pages")
+
+    config = _make_config(tmp_path)
+    total_initial = 640
+    initial_pages: dict[tuple[str, int], PageRecord] = {}
+    initial_chunks: list[ChunkRecord] = []
+    initial_errors: list[ProcessingError] = []
+
+    for i in range(total_initial):
+        page_num = i + 1
+        initial_pages[("doc-bulk", page_num)] = PageRecord(
+            collection_id="col-bulk",
+            document_id="doc-bulk",
+            page_number=page_num,
+            status="processed",
+            text=f"Chunk {i} covenant schedule bmmetric{i:04d}",
+            extraction_method="pymupdf+ocr" if i % 2 == 0 else "pymupdf",
+        )
+        initial_chunks.append(
+            ChunkRecord(
+                collection_id="col-bulk",
+                document_id="doc-bulk",
+                page_number=page_num,
+                chunk_id=f"c-{i:04d}",
+                chunk_index=0,
+                text=f"Chunk {i} covenant schedule bmmetric{i:04d}",
+            )
+        )
+        if i % 2 == 0:
+            initial_errors.append(
+                ProcessingError(
+                    collection_id="col-bulk",
+                    error_id=f"err-{i:04d}",
+                    document_id="doc-bulk",
+                    page_number=page_num,
+                    stage="ocr",
+                    message="Partial OCR warning",
+                )
+            )
+
+    reader = _StubReader(
+        "col-bulk",
+        chunks=initial_chunks,
+        pages=initial_pages,
+        errors=initial_errors,
+    )
+    with BM25CollectionIndex.build_from_reader(reader, config, batch_size=32) as built:
+        assert built.unit_count == 640
+        hit_first = built.search("bmmetric0000", top_k=1)
+        assert hit_first[0].is_partial_page is True
+        hit_odd = built.search("bmmetric0001", top_k=1)
+        assert hit_odd[0].is_partial_page is False
+
+    # Prepare next generation:
+    # - Keep 0..309 unchanged (310 chunks)
+    # - Modify 310..339 (30 chunks)
+    # - Delete 340..639 (300 chunks -> > 256 SQL batch size!)
+    # - Add 640..699 (60 new chunks)
+    # Total live = 400; deleted/modified removed = 330 (> 256 batch loop).
+    updated_chunks: list[ChunkRecord] = list(initial_chunks[:310])
+    for i in range(310, 340):
+        updated_chunks.append(
+            ChunkRecord(
+                collection_id="col-bulk",
+                document_id="doc-bulk",
+                page_number=i + 1,
+                chunk_id=f"c-{i:04d}",
+                chunk_index=0,
+                text=f"Amended covenant {i} bmupdated{i:04d}",
+            )
+        )
+    for i in range(640, 700):
+        page_num = i + 1
+        initial_pages[("doc-bulk", page_num)] = PageRecord(
+            collection_id="col-bulk",
+            document_id="doc-bulk",
+            page_number=page_num,
+            status="processed",
+            text=f"Added addendum {i} bmaddendum{i:04d}",
+            extraction_method="pymupdf",
+        )
+        updated_chunks.append(
+            ChunkRecord(
+                collection_id="col-bulk",
+                document_id="doc-bulk",
+                page_number=page_num,
+                chunk_id=f"c-{i:04d}",
+                chunk_index=0,
+                text=f"Added addendum {i} bmaddendum{i:04d}",
+            )
+        )
+
+    reader._chunks = updated_chunks  # noqa: SLF001
+
+    # First inject failure AFTER deletion batches and upserts inside transaction -> must roll back completely!
+    original_connect = bm25_mod._connect_sqlite
+
+    class _AbortPreCommitConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> sqlite3.Cursor:
+            if "UPDATE bm25_state" in sql:
+                raise RuntimeError("Simulated abort right before commit after deletions")
+            return self._inner.execute(sql, params)
+
+    def _wrapped_connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+        conn = original_connect(path, read_only=read_only)
+        if not read_only and path.name == "bm25.sqlite3":
+            return _AbortPreCommitConn(conn)  # type: ignore[return-value]
+        return conn
+
+    monkeypatch.setattr(bm25_mod, "_connect_sqlite", _wrapped_connect)
+    with pytest.raises(RuntimeError, match="Simulated abort right before commit"):
+        BM25CollectionIndex.update_from_reader(reader, config, batch_size=32)
+    monkeypatch.undo()
+
+    # Rollback restored all 640 initial chunks intact, including deleted bmmetric0639.
+    with BM25CollectionIndex.load(config, "col-bulk") as after_rollback:
+        assert after_rollback.unit_count == 640
+        assert [h.chunk_id for h in after_rollback.search("bmmetric0639", top_k=1)] == ["c-0639"]
+        assert after_rollback.search("bmaddendum0640", top_k=1) == ()
+
+    # Now perform the actual multi-batch incremental update and verify unchanged chunks are NOT re-tokenized.
+    tokenized_texts: list[str] = []
+    real_tokenize = bm25_mod.tokenize_for_bm25
+
+    def _spy_tokenize(text: str) -> list[str]:
+        tokenized_texts.append(text)
+        return real_tokenize(text)
+
+    monkeypatch.setattr(bm25_mod, "tokenize_for_bm25", _spy_tokenize)
+    with BM25CollectionIndex.update_from_reader(reader, config, batch_size=32) as updated:
+        assert updated.unit_count == 400
+        # 30 modified + 60 added = 90 tokenized; 310 unchanged were NOT re-tokenized!
+        assert len(tokenized_texts) == 90
+        assert [h.chunk_id for h in updated.search("bmmetric0000", top_k=1)] == ["c-0000"]
+        assert [h.chunk_id for h in updated.search("bmupdated0310", top_k=1)] == ["c-0310"]
+        assert updated.search("bmmetric0310", top_k=1) == ()
+        assert updated.search("bmmetric0639", top_k=1) == ()
+        assert [h.chunk_id for h in updated.search("bmaddendum0699", top_k=1)] == ["c-0699"]
+    monkeypatch.undo()
+
+    # Unchanged re-run skips all tokenization cleanly.
+    tokenized_texts.clear()
+    monkeypatch.setattr(bm25_mod, "tokenize_for_bm25", _spy_tokenize)
+    with BM25CollectionIndex.update_from_reader(reader, config, batch_size=32) as noop:
+        assert noop.unit_count == 400
+    assert tokenized_texts == []
+
+
+def test_bm25_query_or_matching_single_term_overlap_and_identifiers(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    _seed_collection(
+        repo,
+        "col-or",
+        [
+            _bundle(
+                "col-or",
+                "doc-legal",
+                1,
+                [
+                    (
+                        "c-multi",
+                        0,
+                        "Subordinated indenture under ASC-606 clause 4.2(b) settled $1,250.50 on 2025-03-31.",
+                    ),
+                    (
+                        "c-single",
+                        1,
+                        "Quarterly dividend payment date scheduled for 2025-03-31 without conditions.",
+                    ),
+                    (
+                        "c-none",
+                        2,
+                        "General human resources handbook and vacation policy.",
+                    ),
+                ],
+            )
+        ],
+    )
+    reader = SqliteCollectionReader("col-or", config=config.core)
+    with BM25CollectionIndex.build_from_reader(reader, config) as idx:
+        # Query contains 4 canonical clauses; c-single matches ONLY ONE term ("2025-03-31").
+        # OR matching recalls both c-multi and c-single, ranking multi-term match above single-term match.
+        hits = idx.search("subordinated $1,250.50 ASC-606 2025-03-31", top_k=5)
+        assert [h.chunk_id for h in hits] == ["c-multi", "c-single"]
+        assert hits[0].bm25_score < hits[1].bm25_score
+        assert hits[0].score > hits[1].score
+        assert all(h.chunk_id != "c-none" for h in hits)
+
+        # Standalone single identifier queries with OR-safe sanitization preserve matches.
+        assert [h.chunk_id for h in idx.search('"ASC-606" OR NOT 4.2(b)', top_k=5)] == ["c-multi"]
+        assert [h.chunk_id for h in idx.search("$1,250.50", top_k=5)] == ["c-multi"]

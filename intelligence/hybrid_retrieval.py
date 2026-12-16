@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from core.models import PageRecord
+from core.models import ChunkRecord, PageRecord
 from intelligence.bm25_index import (
     BM25CollectionIndex,
     BM25IndexCompatibilityError,
@@ -312,6 +312,7 @@ def hydrate_fused_candidates(
     selected = list(candidates[:validated_top_k])
 
     page_cache: dict[tuple[str, int], PageRecord | None] = {}
+    wanted_pages_by_doc: dict[str, set[int]] = {}
     for candidate in selected:
         if candidate.collection_id != collection_id:
             raise HybridRetrievalError(
@@ -334,6 +335,23 @@ def hydrate_fused_candidates(
                     f"Repository returned mismatched page coordinates for {key!r}"
                 )
             page_cache[key] = page
+            if page.status == "processed":
+                wanted_pages_by_doc.setdefault(candidate.document_id, set()).add(
+                    candidate.page_number
+                )
+
+    live_chunks_by_page: dict[tuple[str, int], dict[str, ChunkRecord]] = {}
+    for doc_id, wanted_pages in wanted_pages_by_doc.items():
+        for live_chunk in reader.iter_chunks(document_id=doc_id):
+            if live_chunk.collection_id != collection_id:
+                raise HybridRetrievalError(
+                    f"Repository returned chunk from collection {live_chunk.collection_id!r}, "
+                    f"expected {collection_id!r}"
+                )
+            if live_chunk.page_number in wanted_pages:
+                live_chunks_by_page.setdefault((doc_id, live_chunk.page_number), {})[
+                    live_chunk.chunk_id
+                ] = live_chunk
 
     evidences: list[RetrievedEvidence] = []
     warnings: list[str] = []
@@ -367,7 +385,19 @@ def hydrate_fused_candidates(
                     f"Source page failed processing for {candidate.document_id} p.{candidate.page_number}; evidence is unverified.",
                 )
             else:
-                source_page_verified = True
+                live_chunk = live_chunks_by_page.get(key, {}).get(candidate.source_id)
+                if candidate.source_type == "chunk" and (
+                    live_chunk is None
+                    or live_chunk.chunk_index != candidate.chunk_index
+                    or live_chunk.text != candidate.snippet
+                ):
+                    source_page_verified = False
+                    _append_unique(
+                        warnings,
+                        f"Indexed chunk {candidate.source_id} on {candidate.document_id} p.{candidate.page_number} is missing or modified in current repository; stale evidence cannot be verified.",
+                    )
+                else:
+                    source_page_verified = True
                 if is_partial_page:
                     _append_unique(
                         warnings,
@@ -682,6 +712,22 @@ class HybridRetriever:
                 )
         else:
             corpus_fingerprint = vector_fp or bm25_fp or compute_corpus_fingerprint(reader)
+
+        if index_stale and hydrated_hits:
+            downgraded: list[RetrievedEvidence] = []
+            downgraded_any = False
+            for hit in hydrated_hits:
+                if hit.source_page_verified:
+                    downgraded.append(hit.model_copy(update={"source_page_verified": False}))
+                    downgraded_any = True
+                else:
+                    downgraded.append(hit)
+            hydrated_hits = tuple(downgraded)
+            if downgraded_any:
+                _append_unique(
+                    warnings,
+                    "Retrieval indexes are stale; returned evidence is marked unverified against current corpus state.",
+                )
 
         return RetrievalResult(
             collection_id=collection_id,

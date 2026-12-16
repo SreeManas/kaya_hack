@@ -45,6 +45,7 @@ _BM25_DB_FILENAME = "bm25.sqlite3"
 _BM25_WRITER_LOCK = ".writer.lock"
 _PAGE_CACHE_CAPACITY = 512
 _MAX_QUERY_TOKENS = 64
+_SQL_BATCH_SIZE = 256
 
 _CURRENCY_PREFIX_MAP = {
     "$": "usd",
@@ -117,13 +118,27 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
 );
 """
 
-_TEMP_SEEN_SCHEMA = """
-CREATE TABLE seen_live (
+_WORK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS partial_pages (
+    document_id TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    PRIMARY KEY (document_id, page_number)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS seen_live (
     chunk_id TEXT PRIMARY KEY CHECK (length(trim(chunk_id)) > 0),
     text_hash TEXT NOT NULL,
     document_id TEXT NOT NULL,
     page_number INTEGER NOT NULL,
     chunk_index INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS remove_positions (
+    position INTEGER PRIMARY KEY CHECK (position >= 0)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS upsert_chunks (
+    chunk_id TEXT PRIMARY KEY CHECK (length(trim(chunk_id)) > 0)
 ) STRICT;
 """
 
@@ -175,6 +190,16 @@ def _fsync_dir(path: Path) -> None:
     finally:
         try:
             os.close(fd)
+        except OSError:
+            pass
+
+
+def _unlink_sqlite_with_sidecars(path: Path) -> None:
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = Path(f"{path}{suffix}")
+        try:
+            if candidate.exists():
+                candidate.unlink()
         except OSError:
             pass
 
@@ -303,7 +328,14 @@ def tokenize_for_bm25(text: str) -> list[str]:
 
 
 def tokenize_query_for_bm25(query: str) -> list[str]:
-    """Deterministically tokenize a search query preserving unique canonical terms in order."""
+    """Deterministically extract unique canonical FTS5 query tokens in order.
+
+    ``BM25CollectionIndex.search()`` double-quotes these sanitized
+    ``[a-z0-9_]+`` tokens and joins them with FTS5 ``OR`` inside a
+    parameterized ``chunk_fts MATCH ?`` predicate. Multi-term queries therefore
+    recall chunks matching any canonical query term while FTS5 BM25 scoring
+    ranks chunks matching more or rarer terms ahead of partial matches.
+    """
     seen: set[str] = set()
     ordered: list[str] = []
     for tok in _tokenize_impl(query, for_query=True):
@@ -392,14 +424,21 @@ def _batched(iterable: Iterable[ChunkRecord], size: int) -> Iterator[list[ChunkR
 
 
 class _BoundedPageCache:
-    """Bounded LRU cache for PageRecord metadata lookups during BM25 indexing."""
+    """Bounded LRU cache for PageRecord and partial-page metadata lookups during BM25 indexing."""
 
-    def __init__(self, reader: CollectionReader, capacity: int = _PAGE_CACHE_CAPACITY) -> None:
+    def __init__(
+        self,
+        reader: CollectionReader,
+        *,
+        work_conn: sqlite3.Connection | None = None,
+        capacity: int = _PAGE_CACHE_CAPACITY,
+    ) -> None:
         self._reader = reader
+        self._work_conn = work_conn
         self._capacity = max(1, capacity)
-        self._cache: OrderedDict[tuple[str, int], PageRecord | None] = OrderedDict()
+        self._cache: OrderedDict[tuple[str, int], tuple[PageRecord | None, bool]] = OrderedDict()
 
-    def get(self, document_id: str, page_number: int) -> PageRecord | None:
+    def get(self, document_id: str, page_number: int) -> tuple[PageRecord | None, bool]:
         key = (document_id, page_number)
         if key in self._cache:
             self._cache.move_to_end(key)
@@ -416,29 +455,60 @@ class _BoundedPageCache:
                     f"expected {self._reader.collection_id!r}"
                 )
 
-        self._cache[key] = page
+        is_partial = False
+        if self._work_conn is not None:
+            row = self._work_conn.execute(
+                "SELECT 1 FROM partial_pages WHERE document_id = ? AND page_number = ? LIMIT 1",
+                (document_id, page_number),
+            ).fetchone()
+            is_partial = row is not None
+        elif page is not None and page.extraction_method and "partial" in page.extraction_method.lower():
+            is_partial = True
+
+        entry = (page, is_partial)
+        self._cache[key] = entry
         if len(self._cache) > self._capacity:
             self._cache.popitem(last=False)
-        return page
+        return entry
 
 
-def _collect_partial_pages(reader: CollectionReader) -> set[tuple[str, int]]:
-    partial: set[tuple[str, int]] = set()
-    for err in reader.iter_errors():
-        if err.collection_id != reader.collection_id:
-            raise ValueError(
-                f"ProcessingError {err.error_id} belongs to {err.collection_id!r}, "
-                f"expected {reader.collection_id!r}"
-            )
-        if err.document_id is not None and err.page_number is not None and err.stage != "ingestion":
-            partial.add((err.document_id, err.page_number))
-    return partial
+def _populate_partial_pages(
+    work_conn: sqlite3.Connection,
+    reader: CollectionReader,
+    *,
+    expected_collection_id: str,
+    batch_size: int = _SQL_BATCH_SIZE,
+) -> None:
+    """Stream non-ingestion ProcessingErrors into disk-backed partial_pages in bounded batches."""
+    err_iter = iter(reader.iter_errors())
+    while raw_errs := list(islice(err_iter, batch_size)):
+        rows: list[tuple[str, int]] = []
+        for err in raw_errs:
+            if err.collection_id != expected_collection_id:
+                raise ValueError(
+                    f"ProcessingError {err.error_id} belongs to {err.collection_id!r}, "
+                    f"expected {expected_collection_id!r}"
+                )
+            if err.document_id is not None and err.page_number is not None and err.stage != "ingestion":
+                rows.append((err.document_id, err.page_number))
+        if rows:
+            work_conn.execute("BEGIN IMMEDIATE")
+            try:
+                work_conn.executemany(
+                    "INSERT OR IGNORE INTO partial_pages (document_id, page_number) VALUES (?, ?)",
+                    rows,
+                )
+                work_conn.commit()
+            except Exception:
+                work_conn.rollback()
+                raise
 
 
 def _verify_bm25_db(
     db_path: Path,
     *,
     expected_collection_id: str,
+    verify_sqlite_integrity: bool = False,
 ) -> tuple[sqlite3.Connection, int, str, str, str]:
     try:
         conn = _connect_sqlite(db_path, read_only=True)
@@ -446,6 +516,13 @@ def _verify_bm25_db(
         raise CorruptBM25IndexError(f"Cannot open BM25 database {db_path}: {exc}") from exc
 
     try:
+        if verify_sqlite_integrity:
+            integrity_rows = conn.execute("PRAGMA integrity_check").fetchall()
+            if integrity_rows != [("ok",)]:
+                raise CorruptBM25IndexError(
+                    f"SQLite integrity_check failed for {db_path}: {integrity_rows!r}"
+                )
+
         state_row = conn.execute(
             """
             SELECT format_version, tokenizer_version, collection_id, unit_count,
@@ -481,6 +558,19 @@ def _verify_bm25_db(
             raise CorruptBM25IndexError(
                 f"BM25 FTS5 row count ({fts_count}) disagrees with chunk count ({chunk_count})."
             )
+        if verify_sqlite_integrity:
+            orphan_chunk = conn.execute(
+                """
+                SELECT m.position FROM bm25_chunks AS m
+                LEFT JOIN chunk_fts AS f ON f.rowid = m.position
+                WHERE f.rowid IS NULL
+                LIMIT 1
+                """
+            ).fetchone()
+            if orphan_chunk is not None:
+                raise CorruptBM25IndexError(
+                    f"BM25 chunk position {orphan_chunk[0]} missing corresponding chunk_fts rowid."
+                )
         bad_col = conn.execute(
             "SELECT collection_id, chunk_id FROM bm25_chunks WHERE collection_id != ? LIMIT 1",
             (expected_collection_id,),
@@ -497,6 +587,93 @@ def _verify_bm25_db(
     except sqlite3.Error as exc:
         conn.close()
         raise CorruptBM25IndexError(f"Corrupt BM25 database {db_path}: {exc}") from exc
+
+
+def _validate_staged_bm25_db(
+    staging_path: Path,
+    *,
+    expected_collection_id: str,
+) -> None:
+    """Validate a closed, fsynced staged BM25 database before atomic activation."""
+    ro_conn, _, _, _, _ = _verify_bm25_db(
+        staging_path,
+        expected_collection_id=expected_collection_id,
+        verify_sqlite_integrity=True,
+    )
+    ro_conn.close()
+
+
+def _activate_staged_bm25_db(
+    staging_path: Path,
+    final_db_path: Path,
+    bm25_dir: Path,
+) -> None:
+    """Atomically replace the active BM25 database with the validated staging file."""
+    _fsync_dir(bm25_dir)
+    os.replace(staging_path, final_db_path)
+    _fsync_dir(bm25_dir)
+
+
+def _fetch_bm25_sigs_by_ids(
+    conn: sqlite3.Connection,
+    table: Literal["bm25_chunks", "seen_live"],
+    chunk_ids: Sequence[str],
+) -> dict[str, tuple[str, str, int, int]]:
+    """Batch-fetch chunk identity signatures for <= _SQL_BATCH_SIZE slices."""
+    found: dict[str, tuple[str, str, int, int]] = {}
+    for idx in range(0, len(chunk_ids), _SQL_BATCH_SIZE):
+        slice_ids = chunk_ids[idx : idx + _SQL_BATCH_SIZE]
+        if not slice_ids:
+            continue
+        placeholders = ",".join("?" for _ in slice_ids)
+        rows = conn.execute(
+            f"SELECT chunk_id, text_hash, document_id, page_number, chunk_index FROM {table} WHERE chunk_id IN ({placeholders})",
+            tuple(slice_ids),
+        ).fetchall()
+        for r in rows:
+            found[str(r[0])] = (str(r[1]), str(r[2]), int(r[3]), int(r[4]))
+    return found
+
+
+def _fetch_bm25_positions_by_ids(
+    conn: sqlite3.Connection,
+    chunk_ids: Sequence[str],
+) -> dict[str, tuple[int, str, str, int, int]]:
+    """Batch-fetch existing chunk positions and identity signatures from bm25_chunks."""
+    found: dict[str, tuple[int, str, str, int, int]] = {}
+    for idx in range(0, len(chunk_ids), _SQL_BATCH_SIZE):
+        slice_ids = chunk_ids[idx : idx + _SQL_BATCH_SIZE]
+        if not slice_ids:
+            continue
+        placeholders = ",".join("?" for _ in slice_ids)
+        rows = conn.execute(
+            f"SELECT chunk_id, position, text_hash, document_id, page_number, chunk_index FROM bm25_chunks WHERE chunk_id IN ({placeholders})",
+            tuple(slice_ids),
+        ).fetchall()
+        for r in rows:
+            found[str(r[0])] = (int(r[1]), str(r[2]), str(r[3]), int(r[4]), int(r[5]))
+    return found
+
+
+def _fetch_chunk_id_set(
+    conn: sqlite3.Connection,
+    table: Literal["upsert_chunks", "bm25_chunks"],
+    chunk_ids: Sequence[str],
+) -> set[str]:
+    """Batch-fetch matching chunk_id values for at most one streaming batch."""
+    found: set[str] = set()
+    for idx in range(0, len(chunk_ids), _SQL_BATCH_SIZE):
+        slice_ids = chunk_ids[idx : idx + _SQL_BATCH_SIZE]
+        if not slice_ids:
+            continue
+        placeholders = ",".join("?" for _ in slice_ids)
+        rows = conn.execute(
+            f"SELECT chunk_id FROM {table} WHERE chunk_id IN ({placeholders})",
+            tuple(slice_ids),
+        ).fetchall()
+        for r in rows:
+            found.add(str(r[0]))
+    return found
 
 
 class BM25CollectionIndex:
@@ -576,7 +753,16 @@ class BM25CollectionIndex:
         top_k: int = 8,
         filters: RetrievalFilter | None = None,
     ) -> tuple[BM25SearchHit, ...]:
-        """Search indexed chunks using FTS5 BM25 (lower raw score = higher relevance)."""
+        """Search indexed chunks using FTS5 BM25 with OR-joined sanitized query tokens.
+
+        Canonical tokens produced by ``tokenize_query_for_bm25(query)`` are
+        double-quoted and joined with ``OR`` in a parameterized ``chunk_fts
+        MATCH ?`` predicate so partial-term matches are recalled while FTS5 BM25
+        ranks chunks with more matching terms (and lower negative raw ``bm25``
+        scores) ahead of single-term matches. Raw query operators such as
+        ``AND``/``OR``/``NOT``/``NEAR``/wildcards are never interpreted as FTS5
+        syntax.
+        """
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a nonblank string")
         if type(top_k) is not int or top_k < 1:
@@ -587,6 +773,7 @@ class BM25CollectionIndex:
         query_tokens = tokenize_query_for_bm25(query)
         if not query_tokens:
             return ()
+        # Double-quoted canonical [a-z0-9_]+ tokens joined with OR; lower FTS5 bm25() = higher relevance.
         match_expr = " OR ".join(f'"{tok}"' for tok in query_tokens)
 
         clauses: list[str] = ["chunk_fts MATCH ?", "m.collection_id = ?"]
@@ -719,23 +906,32 @@ class BM25CollectionIndex:
         bm25_dir.mkdir(parents=True, exist_ok=True)
         final_db_path = bm25_dir / _BM25_DB_FILENAME
         staging_path = bm25_dir / f".staging_bm25_{os.getpid()}_{uuid4().hex[:8]}.sqlite3"
+        work_dir = tempfile.mkdtemp(prefix="ledis_bm25_build_work_")
+        work_db_path = Path(work_dir) / "work.sqlite3"
 
-        partial_pages = _collect_partial_pages(reader)
-        page_cache = _BoundedPageCache(reader)
         now_iso = _utc_now()
         next_pos = 0
         fingerprint_hasher = hashlib.sha256()
         conn: sqlite3.Connection | None = None
+        work_conn: sqlite3.Connection | None = None
 
         try:
+            work_conn = _connect_sqlite(work_db_path, read_only=False)
+            work_conn.executescript(_WORK_SCHEMA)
+            _populate_partial_pages(
+                work_conn,
+                reader,
+                expected_collection_id=collection_id,
+            )
+            page_cache = _BoundedPageCache(reader, work_conn=work_conn)
             conn = _init_bm25_db(staging_path)
 
             for raw_batch in _batched(reader.iter_chunks(), effective_batch):
                 chunk_rows: list[tuple[object, ...]] = []
                 fts_rows: list[tuple[int, str]] = []
                 batch_seen: dict[str, tuple[str, str, int, int]] = {}
-                batch_page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
-                batch_ext_methods: dict[tuple[str, int], str | None] = {}
+                batch_sigs: list[tuple[ChunkRecord, str, tuple[str, str, int, int]]] = []
+                unique_ids_in_batch: list[str] = []
 
                 for chunk in raw_batch:
                     if chunk.collection_id != collection_id:
@@ -745,16 +941,25 @@ class BM25CollectionIndex:
                         )
                     t_hash = _sha256_text(chunk.text)
                     sig = (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index)
+                    existing_in_batch = batch_seen.get(chunk.chunk_id)
+                    if existing_in_batch is not None:
+                        if existing_in_batch != sig:
+                            raise BM25IndexConflictError(
+                                f"Conflicting duplicate chunk_id {chunk.chunk_id!r} in collection {collection_id!r}."
+                            )
+                        continue
+                    batch_seen[chunk.chunk_id] = sig
+                    batch_sigs.append((chunk, t_hash, sig))
+                    unique_ids_in_batch.append(chunk.chunk_id)
 
-                    existing_sig = batch_seen.get(chunk.chunk_id)
-                    if existing_sig is None:
-                        row = conn.execute(
-                            "SELECT text_hash, document_id, page_number, chunk_index FROM bm25_chunks WHERE chunk_id = ?",
-                            (chunk.chunk_id,),
-                        ).fetchone()
-                        if row is not None:
-                            existing_sig = (str(row[0]), str(row[1]), int(row[2]), int(row[3]))
+                existing_in_db = _fetch_bm25_sigs_by_ids(
+                    conn,
+                    "bm25_chunks",
+                    unique_ids_in_batch,
+                )
 
+                for chunk, t_hash, sig in batch_sigs:
+                    existing_sig = existing_in_db.get(chunk.chunk_id)
                     if existing_sig is not None:
                         if existing_sig == sig:
                             continue
@@ -762,22 +967,19 @@ class BM25CollectionIndex:
                             f"Conflicting duplicate chunk_id {chunk.chunk_id!r} in collection {collection_id!r}."
                         )
 
-                    batch_seen[chunk.chunk_id] = sig
-                    page_key = (chunk.document_id, chunk.page_number)
-                    if page_key not in batch_page_statuses:
-                        page_rec = page_cache.get(chunk.document_id, chunk.page_number)
-                        if page_rec is None:
-                            logger.warning(
-                                "Missing source PageRecord for (%s, %s, p.%s) during BM25 indexing.",
-                                collection_id,
-                                chunk.document_id,
-                                chunk.page_number,
-                            )
-                            batch_page_statuses[page_key] = "missing"
-                            batch_ext_methods[page_key] = None
-                        else:
-                            batch_page_statuses[page_key] = page_rec.status
-                            batch_ext_methods[page_key] = page_rec.extraction_method
+                    page_rec, is_partial = page_cache.get(chunk.document_id, chunk.page_number)
+                    if page_rec is None:
+                        logger.warning(
+                            "Missing source PageRecord for (%s, %s, p.%s) during BM25 indexing.",
+                            collection_id,
+                            chunk.document_id,
+                            chunk.page_number,
+                        )
+                        page_status: Literal["processed", "failed", "missing"] = "missing"
+                        ext_method: str | None = None
+                    else:
+                        page_status = page_rec.status
+                        ext_method = page_rec.extraction_method
 
                     search_tokens = " ".join(tokenize_for_bm25(chunk.text))
                     chunk_rows.append(
@@ -789,9 +991,9 @@ class BM25CollectionIndex:
                             chunk.chunk_id,
                             chunk.chunk_index,
                             "chunk",
-                            batch_ext_methods.get(page_key),
-                            int(page_key in partial_pages),
-                            batch_page_statuses.get(page_key, "processed"),
+                            ext_method,
+                            int(is_partial),
+                            page_status,
                             chunk.text,
                             t_hash,
                         )
@@ -852,42 +1054,37 @@ class BM25CollectionIndex:
                         now_iso,
                     ),
                 )
+                conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES ('integrity-check')")
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
 
+            work_conn.close()
+            work_conn = None
             conn.close()
             conn = None
-            _fsync_file(staging_path)
-            _fsync_dir(bm25_dir)
-            os.replace(staging_path, final_db_path)
-            _fsync_dir(bm25_dir)
 
-            ro_conn, verified_count, verified_fp, c_at, u_at = _verify_bm25_db(
-                final_db_path,
+            _fsync_file(staging_path)
+            _validate_staged_bm25_db(
+                staging_path,
                 expected_collection_id=collection_id,
             )
-            return cls(
-                collection_id=collection_id,
-                bm25_dir=bm25_dir,
-                unit_count=verified_count,
-                corpus_fingerprint=verified_fp,
-                created_at=c_at,
-                updated_at=u_at,
-                conn=ro_conn,
-            )
+            _activate_staged_bm25_db(staging_path, final_db_path, bm25_dir)
+            return cls.load(config, collection_id)
         finally:
+            if work_conn is not None:
+                try:
+                    work_conn.close()
+                except sqlite3.Error:
+                    pass
             if conn is not None:
                 try:
                     conn.close()
                 except sqlite3.Error:
                     pass
-            if staging_path.exists():
-                try:
-                    staging_path.unlink()
-                except OSError:
-                    pass
+            _unlink_sqlite_with_sidecars(staging_path)
+            shutil.rmtree(work_dir, ignore_errors=True)
 
     @classmethod
     def update_from_reader(
@@ -917,7 +1114,7 @@ class BM25CollectionIndex:
                 )
 
             try:
-                ro_conn, existing_count, stored_fp, created_at, _ = _verify_bm25_db(
+                ro_conn, existing_count, stored_fp, _, _ = _verify_bm25_db(
                     db_path,
                     expected_collection_id=collection_id,
                 )
@@ -930,25 +1127,31 @@ class BM25CollectionIndex:
                 )
             ro_conn.close()
 
-            verify_temp_dir = tempfile.mkdtemp(prefix="ledis_bm25_verify_")
-            verify_db_path = Path(verify_temp_dir) / "verify.sqlite3"
-            verify_conn: sqlite3.Connection | None = None
+            work_dir = tempfile.mkdtemp(prefix="ledis_bm25_verify_")
+            work_db_path = Path(work_dir) / "work.sqlite3"
+            work_conn: sqlite3.Connection | None = None
+            read_existing: sqlite3.Connection | None = None
             rw_conn: sqlite3.Connection | None = None
 
             live_hasher = hashlib.sha256()
             live_count = 0
-            modified_positions: list[int] = []
-            deleted_positions: list[int] = []
-            needs_insert_ids_count = 0
 
             try:
-                verify_conn = _connect_sqlite(verify_db_path, read_only=False)
-                verify_conn.executescript(_TEMP_SEEN_SCHEMA)
-                verify_conn.execute("BEGIN IMMEDIATE")
+                work_conn = _connect_sqlite(work_db_path, read_only=False)
+                work_conn.executescript(_WORK_SCHEMA)
+                _populate_partial_pages(
+                    work_conn,
+                    reader,
+                    expected_collection_id=collection_id,
+                )
 
                 read_existing = _connect_sqlite(db_path, read_only=True)
-                try:
-                    for chunk in reader.iter_chunks():
+                for raw_batch in _batched(reader.iter_chunks(), effective_batch):
+                    batch_seen: dict[str, tuple[str, str, int, int]] = {}
+                    batch_candidates: list[tuple[ChunkRecord, str, tuple[str, str, int, int]]] = []
+                    candidate_ids: list[str] = []
+
+                    for chunk in raw_batch:
                         if chunk.collection_id != collection_id:
                             raise ValueError(
                                 f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, "
@@ -956,22 +1159,40 @@ class BM25CollectionIndex:
                             )
                         t_hash = _sha256_text(chunk.text)
                         sig = (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index)
-
-                        seen_row = verify_conn.execute(
-                            "SELECT text_hash, document_id, page_number, chunk_index FROM seen_live WHERE chunk_id = ?",
-                            (chunk.chunk_id,),
-                        ).fetchone()
-                        if seen_row is not None:
-                            if (str(seen_row[0]), str(seen_row[1]), int(seen_row[2]), int(seen_row[3])) != sig:
+                        intra_sig = batch_seen.get(chunk.chunk_id)
+                        if intra_sig is not None:
+                            if intra_sig != sig:
                                 raise BM25IndexConflictError(
                                     f"Conflicting duplicate chunk_id {chunk.chunk_id!r} in reader for {collection_id!r}."
                                 )
                             continue
+                        batch_seen[chunk.chunk_id] = sig
+                        batch_candidates.append((chunk, t_hash, sig))
+                        candidate_ids.append(chunk.chunk_id)
 
-                        verify_conn.execute(
-                            "INSERT INTO seen_live (chunk_id, text_hash, document_id, page_number, chunk_index) VALUES (?, ?, ?, ?, ?)",
-                            (chunk.chunk_id, t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index),
-                        )
+                    seen_sigs = _fetch_bm25_sigs_by_ids(work_conn, "seen_live", candidate_ids)
+                    unseen_candidates: list[tuple[ChunkRecord, str, tuple[str, str, int, int]]] = []
+                    unseen_ids: list[str] = []
+                    for chunk, t_hash, sig in batch_candidates:
+                        prior_sig = seen_sigs.get(chunk.chunk_id)
+                        if prior_sig is not None:
+                            if prior_sig != sig:
+                                raise BM25IndexConflictError(
+                                    f"Conflicting duplicate chunk_id {chunk.chunk_id!r} in reader for {collection_id!r}."
+                                )
+                            continue
+                        unseen_candidates.append((chunk, t_hash, sig))
+                        unseen_ids.append(chunk.chunk_id)
+
+                    if not unseen_candidates:
+                        continue
+
+                    existing_rows = _fetch_bm25_positions_by_ids(read_existing, unseen_ids)
+                    seen_live_rows: list[tuple[str, str, str, int, int]] = []
+                    remove_pos_rows: list[tuple[int]] = []
+                    upsert_rows: list[tuple[str]] = []
+
+                    for chunk, t_hash, sig in unseen_candidates:
                         live_count += 1
                         live_hasher.update(
                             (
@@ -979,142 +1200,203 @@ class BM25CollectionIndex:
                                 f"{chunk.chunk_index}\t{t_hash}\n"
                             ).encode("utf-8")
                         )
+                        seen_live_rows.append(
+                            (
+                                chunk.chunk_id,
+                                t_hash,
+                                chunk.document_id,
+                                chunk.page_number,
+                                chunk.chunk_index,
+                            )
+                        )
+                        old = existing_rows.get(chunk.chunk_id)
+                        if old is None:
+                            upsert_rows.append((chunk.chunk_id,))
+                        else:
+                            old_pos, old_sig = old[0], (old[1], old[2], old[3], old[4])
+                            if old_sig != sig:
+                                remove_pos_rows.append((old_pos,))
+                                upsert_rows.append((chunk.chunk_id,))
 
-                        old_row = read_existing.execute(
-                            "SELECT position, text_hash, document_id, page_number, chunk_index FROM bm25_chunks WHERE chunk_id = ?",
-                            (chunk.chunk_id,),
-                        ).fetchone()
-                        if old_row is None:
-                            needs_insert_ids_count += 1
-                        elif (str(old_row[1]), str(old_row[2]), int(old_row[3]), int(old_row[4])) != sig:
-                            modified_positions.append(int(old_row[0]))
+                    work_conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        work_conn.executemany(
+                            "INSERT INTO seen_live (chunk_id, text_hash, document_id, page_number, chunk_index) VALUES (?, ?, ?, ?, ?)",
+                            seen_live_rows,
+                        )
+                        if remove_pos_rows:
+                            work_conn.executemany(
+                                "INSERT OR IGNORE INTO remove_positions (position) VALUES (?)",
+                                remove_pos_rows,
+                            )
+                        if upsert_rows:
+                            work_conn.executemany(
+                                "INSERT OR IGNORE INTO upsert_chunks (chunk_id) VALUES (?)",
+                                upsert_rows,
+                            )
+                        work_conn.commit()
+                    except Exception:
+                        work_conn.rollback()
+                        raise
 
-                    verify_conn.commit()
-                finally:
-                    read_existing.close()
-
-                verify_conn.close()
-                verify_conn = None
+                read_existing.close()
+                read_existing = None
 
                 live_fingerprint = (
                     f"empty:{live_hasher.hexdigest()}" if live_count == 0 else live_hasher.hexdigest()
                 )
 
-                # Determine deleted rows in SQL using attached verify DB without full-corpus Python sets.
-                rw_conn = _connect_sqlite(db_path, read_only=False)
-                rw_conn.execute("ATTACH DATABASE ? AS live_verify", (str(verify_db_path),))
-                deleted_positions = [
-                    int(r[0])
-                    for r in rw_conn.execute(
-                        """
-                        SELECT m.position
-                        FROM main.bm25_chunks AS m
-                        WHERE NOT EXISTS (
-                            SELECT 1 FROM live_verify.seen_live AS s WHERE s.chunk_id = m.chunk_id
+                # Record deleted chunk positions into disk-backed remove_positions via SQL join.
+                work_conn.execute("ATTACH DATABASE ? AS existing_db", (str(db_path),))
+                attached_existing = True
+                try:
+                    work_conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        work_conn.execute(
+                            """
+                            INSERT OR IGNORE INTO remove_positions (position)
+                            SELECT e.position
+                            FROM existing_db.bm25_chunks AS e
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM main.seen_live AS s WHERE s.chunk_id = e.chunk_id
+                            )
+                            """
                         )
-                        """
-                    ).fetchall()
-                ]
-                rw_conn.execute("DETACH DATABASE live_verify")
+                        work_conn.commit()
+                    except Exception:
+                        work_conn.rollback()
+                        raise
+                finally:
+                    if attached_existing:
+                        work_conn.execute("DETACH DATABASE existing_db")
+
+                remove_count = int(
+                    work_conn.execute("SELECT COUNT(*) FROM remove_positions").fetchone()[0]
+                )
+                upsert_count = int(
+                    work_conn.execute("SELECT COUNT(*) FROM upsert_chunks").fetchone()[0]
+                )
 
                 if (
-                    not deleted_positions
-                    and not modified_positions
-                    and needs_insert_ids_count == 0
+                    remove_count == 0
+                    and upsert_count == 0
                     and live_count == existing_count
                     and live_fingerprint == stored_fp
                 ):
-                    rw_conn.close()
-                    rw_conn = None
+                    work_conn.close()
+                    work_conn = None
                     return cls.load(config, collection_id)
 
                 now_iso = _utc_now()
-                partial_pages = _collect_partial_pages(reader)
-                page_cache = _BoundedPageCache(reader)
-                remove_positions = deleted_positions + modified_positions
-
-                max_pos_row = rw_conn.execute("SELECT COALESCE(MAX(position), -1) FROM bm25_chunks").fetchone()
-                next_pos = int(max_pos_row[0]) + 1
-
+                page_cache = _BoundedPageCache(reader, work_conn=work_conn)
+                rw_conn = _connect_sqlite(db_path, read_only=False)
                 rw_conn.execute("BEGIN IMMEDIATE")
                 try:
-                    for pos_batch_idx in range(0, len(remove_positions), 256):
-                        pos_slice = remove_positions[pos_batch_idx : pos_batch_idx + 256]
-                        placeholders = ",".join("?" for _ in pos_slice)
-                        rw_conn.execute(f"DELETE FROM chunk_fts WHERE rowid IN ({placeholders})", tuple(pos_slice))
-                        rw_conn.execute(f"DELETE FROM bm25_chunks WHERE position IN ({placeholders})", tuple(pos_slice))
+                    last_pos = -1
+                    while True:
+                        pos_batch = [
+                            int(r[0])
+                            for r in work_conn.execute(
+                                "SELECT position FROM remove_positions WHERE position > ? ORDER BY position ASC LIMIT ?",
+                                (last_pos, _SQL_BATCH_SIZE),
+                            ).fetchall()
+                        ]
+                        if not pos_batch:
+                            break
+                        last_pos = pos_batch[-1]
+                        placeholders = ",".join("?" for _ in pos_batch)
+                        rw_conn.execute(
+                            f"DELETE FROM chunk_fts WHERE rowid IN ({placeholders})",
+                            tuple(pos_batch),
+                        )
+                        rw_conn.execute(
+                            f"DELETE FROM bm25_chunks WHERE position IN ({placeholders})",
+                            tuple(pos_batch),
+                        )
 
-                    seen_new_in_stream: set[str] = set()
+                    max_pos_row = rw_conn.execute(
+                        "SELECT COALESCE(MAX(position), -1) FROM bm25_chunks"
+                    ).fetchone()
+                    next_pos = int(max_pos_row[0]) + 1
 
-                    def _iter_upserts() -> Iterator[ChunkRecord]:
-                        for chunk in reader.iter_chunks():
-                            if chunk.collection_id != collection_id:
+                    if upsert_count > 0:
+                        for raw_batch in _batched(reader.iter_chunks(), effective_batch):
+                            batch_unique: list[ChunkRecord] = []
+                            batch_seen_ids: set[str] = set()
+                            for chunk in raw_batch:
+                                if chunk.collection_id != collection_id:
+                                    continue
+                                if chunk.chunk_id in batch_seen_ids:
+                                    continue
+                                batch_seen_ids.add(chunk.chunk_id)
+                                batch_unique.append(chunk)
+
+                            if not batch_unique:
                                 continue
-                            if chunk.chunk_id in seen_new_in_stream:
-                                continue
-                            existing = rw_conn.execute(
-                                "SELECT 1 FROM bm25_chunks WHERE chunk_id = ?",
-                                (chunk.chunk_id,),
-                            ).fetchone()
-                            if existing is not None:
-                                continue
-                            seen_new_in_stream.add(chunk.chunk_id)
-                            yield chunk
 
-                    for upsert_batch in _batched(_iter_upserts(), effective_batch):
-                        chunk_rows: list[tuple[object, ...]] = []
-                        fts_rows: list[tuple[int, str]] = []
-                        batch_page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
-                        batch_ext_methods: dict[tuple[str, int], str | None] = {}
+                            batch_ids = [c.chunk_id for c in batch_unique]
+                            needed_ids = _fetch_chunk_id_set(work_conn, "upsert_chunks", batch_ids)
+                            if not needed_ids:
+                                continue
+                            already_written = _fetch_chunk_id_set(rw_conn, "bm25_chunks", list(needed_ids))
 
-                        for chunk in upsert_batch:
-                            page_key = (chunk.document_id, chunk.page_number)
-                            if page_key not in batch_page_statuses:
-                                page_rec = page_cache.get(chunk.document_id, chunk.page_number)
-                                if page_rec is None:
-                                    batch_page_statuses[page_key] = "missing"
-                                    batch_ext_methods[page_key] = None
-                                else:
-                                    batch_page_statuses[page_key] = page_rec.status
-                                    batch_ext_methods[page_key] = page_rec.extraction_method
-                            t_hash = _sha256_text(chunk.text)
-                            search_tokens = " ".join(tokenize_for_bm25(chunk.text))
-                            chunk_rows.append(
-                                (
-                                    next_pos,
-                                    chunk.collection_id,
+                            chunk_rows: list[tuple[object, ...]] = []
+                            fts_rows: list[tuple[int, str]] = []
+                            for chunk in batch_unique:
+                                if chunk.chunk_id not in needed_ids or chunk.chunk_id in already_written:
+                                    continue
+                                page_rec, is_partial = page_cache.get(
                                     chunk.document_id,
                                     chunk.page_number,
-                                    chunk.chunk_id,
-                                    chunk.chunk_index,
-                                    "chunk",
-                                    batch_ext_methods.get(page_key),
-                                    int(page_key in partial_pages),
-                                    batch_page_statuses.get(page_key, "processed"),
-                                    chunk.text,
-                                    t_hash,
                                 )
-                            )
-                            fts_rows.append((next_pos, search_tokens))
-                            next_pos += 1
+                                if page_rec is None:
+                                    page_status: Literal["processed", "failed", "missing"] = "missing"
+                                    ext_method: str | None = None
+                                else:
+                                    page_status = page_rec.status
+                                    ext_method = page_rec.extraction_method
+                                t_hash = _sha256_text(chunk.text)
+                                search_tokens = " ".join(tokenize_for_bm25(chunk.text))
+                                chunk_rows.append(
+                                    (
+                                        next_pos,
+                                        chunk.collection_id,
+                                        chunk.document_id,
+                                        chunk.page_number,
+                                        chunk.chunk_id,
+                                        chunk.chunk_index,
+                                        "chunk",
+                                        ext_method,
+                                        int(is_partial),
+                                        page_status,
+                                        chunk.text,
+                                        t_hash,
+                                    )
+                                )
+                                fts_rows.append((next_pos, search_tokens))
+                                next_pos += 1
 
-                        if chunk_rows:
-                            rw_conn.executemany(
-                                """
-                                INSERT INTO bm25_chunks (
-                                    position, collection_id, document_id, page_number, chunk_id, chunk_index,
-                                    source_type, extraction_method, is_partial_page, page_status, text, text_hash
+                            if chunk_rows:
+                                rw_conn.executemany(
+                                    """
+                                    INSERT INTO bm25_chunks (
+                                        position, collection_id, document_id, page_number, chunk_id, chunk_index,
+                                        source_type, extraction_method, is_partial_page, page_status, text, text_hash
+                                    )
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    chunk_rows,
                                 )
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                chunk_rows,
-                            )
-                            rw_conn.executemany(
-                                "INSERT INTO chunk_fts(rowid, search_tokens) VALUES (?, ?)",
-                                fts_rows,
-                            )
+                                rw_conn.executemany(
+                                    "INSERT INTO chunk_fts(rowid, search_tokens) VALUES (?, ?)",
+                                    fts_rows,
+                                )
 
                     final_count = int(rw_conn.execute("SELECT COUNT(*) FROM bm25_chunks").fetchone()[0])
+                    if final_count != live_count:
+                        raise CorruptBM25IndexError(
+                            f"BM25 incremental update count mismatch ({final_count} != {live_count})."
+                        )
                     rw_conn.execute(
                         """
                         UPDATE bm25_state
@@ -1123,6 +1405,7 @@ class BM25CollectionIndex:
                         """,
                         (final_count, live_fingerprint, now_iso),
                     )
+                    rw_conn.execute("INSERT INTO chunk_fts(chunk_fts) VALUES ('integrity-check')")
                     rw_conn.commit()
                 except Exception:
                     rw_conn.rollback()
@@ -1131,13 +1414,20 @@ class BM25CollectionIndex:
                     rw_conn.close()
                     rw_conn = None
 
+                work_conn.close()
+                work_conn = None
                 _fsync_file(db_path)
                 _fsync_dir(bm25_dir)
                 return cls.load(config, collection_id)
             finally:
-                if verify_conn is not None:
+                if read_existing is not None:
                     try:
-                        verify_conn.close()
+                        read_existing.close()
+                    except sqlite3.Error:
+                        pass
+                if work_conn is not None:
+                    try:
+                        work_conn.close()
                     except sqlite3.Error:
                         pass
                 if rw_conn is not None:
@@ -1145,7 +1435,7 @@ class BM25CollectionIndex:
                         rw_conn.close()
                     except sqlite3.Error:
                         pass
-                shutil.rmtree(verify_temp_dir, ignore_errors=True)
+                shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def build_or_load_bm25_index(

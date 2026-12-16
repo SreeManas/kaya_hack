@@ -931,10 +931,134 @@ def test_hybrid_empty_indexes_no_results_and_staleness_detection(tmp_path: Path)
     stale_hybrid = asyncio.run(retriever.retrieve(reader_stale, "liquidity", top_k=5))
     assert stale_hybrid.index_stale is True
     assert stale_hybrid.degraded is False
+    assert all(not h.source_page_verified for h in stale_hybrid.hits)
     assert any("stale" in w.lower() for w in stale_hybrid.warnings)
 
     with pytest.raises(ValueError, match="nonblank"):
         asyncio.run(retriever.retrieve(reader_stale, "   "))
+
+
+def test_hybrid_stale_index_never_marks_results_verified_and_detects_disagreement(
+    tmp_path: Path,
+) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    _seed(
+        repo,
+        "col-disagree",
+        [
+            _bundle(
+                "col-disagree",
+                "doc-1",
+                1,
+                [("c-v1", 0, "Initial debt covenant $100M ratio clause")],
+                page_text="Initial debt covenant $100M ratio clause",
+            )
+        ],
+    )
+    embedder = _MappingEmbeddingService(
+        vectors_by_substring={
+            "covenant": [1.0, 0.0, 0.0, 0.0],
+            "debt": [0.95, 0.05, 0.0, 0.0],
+            "equity": [0.9, 0.1, 0.0, 0.0],
+        }
+    )
+    reader = SqliteCollectionReader("col-disagree", config=config.core)
+
+    with (
+        asyncio.run(VectorCollectionIndex.build_from_reader(reader, embedder, config)),
+        BM25CollectionIndex.build_from_reader(reader, config),
+    ):
+        pass
+
+    # Add doc-2 and update ONLY BM25 index -> vector and BM25 fingerprints now disagree!
+    repo.upsert_documents(
+        [
+            DocumentRecord(
+                collection_id="col-disagree",
+                document_id="doc-2",
+                source_path="/tmp/doc-2.pdf",
+                page_count=1,
+            )
+        ]
+    )
+    repo.replace_page_bundle(
+        _bundle(
+            "col-disagree",
+            "doc-2",
+            1,
+            [("c-v2", 0, "Incremental equity covenant $200M threshold")],
+            page_text="Incremental equity covenant $200M threshold",
+        )
+    )
+    with BM25CollectionIndex.update_from_reader(reader, config):
+        pass
+
+    # 1. check_staleness=True detects both fingerprint disagreement and vector staleness against reader.
+    res_checked = asyncio.run(
+        retrieve_evidence(
+            reader,
+            config,
+            "covenant",
+            embedding_service=embedder,
+            mode="hybrid",
+            top_k=5,
+            check_staleness=True,
+        )
+    )
+    assert res_checked.index_stale is True
+    assert len(res_checked.hits) == 2
+    assert all(not h.source_page_verified for h in res_checked.hits)
+    joined_warnings = " | ".join(res_checked.warnings).lower()
+    assert "differing corpus fingerprints" in joined_warnings
+    assert "vector index is stale" in joined_warnings
+
+    # 2. check_staleness=False still catches differing vector/BM25 fingerprints and refuses verified status.
+    res_unchecked = asyncio.run(
+        retrieve_evidence(
+            reader,
+            config,
+            "covenant",
+            embedding_service=embedder,
+            mode="hybrid",
+            top_k=5,
+            check_staleness=False,
+        )
+    )
+    assert res_unchecked.index_stale is True
+    assert len(res_unchecked.hits) == 2
+    assert all(not h.source_page_verified for h in res_unchecked.hits)
+    assert any("differing corpus fingerprints" in w.lower() for w in res_unchecked.warnings)
+
+    # 3. Direct replacement of page chunk without rebuilding either index renders stale snippet unverified.
+    repo.replace_page_bundle(
+        _bundle(
+            "col-disagree",
+            "doc-1",
+            1,
+            [("c-v1-new", 0, "Restated debt covenant $900M ratio clause")],
+            page_text="Restated debt covenant $900M ratio clause",
+        )
+    )
+    with BM25CollectionIndex.update_from_reader(reader, config):
+        pass
+    # Query vector-only using stale vector index whose chunk c-v1 no longer exists in doc-1.
+    stale_vec = asyncio.run(
+        retrieve_evidence(
+            reader,
+            config,
+            "debt",
+            embedding_service=embedder,
+            mode="vector",
+            top_k=5,
+            check_staleness=True,
+        )
+    )
+    assert stale_vec.index_stale is True
+    assert len(stale_vec.hits) == 1
+    assert stale_vec.hits[0].source_id == "c-v1"
+    assert stale_vec.hits[0].source_page_verified is False
+    assert any("missing or modified" in w.lower() for w in stale_vec.warnings)
 
 
 def test_config_rrf_weights_schema_validation_and_package_exports() -> None:
