@@ -19,11 +19,19 @@ from intelligence.schemas import (
     TokenUsage,
     VerificationOutcome,
 )
+from intelligence.store import (
+    ApiUsageEntry,
+    CollectionUsageTotals,
+    IntelligenceStore,
+    list_collections,
+)
 
 __all__ = [
+    "ApiUsageEntry",
     "CitationRef",
     "CollectionSummary",
     "CollectionSummaryReport",
+    "CollectionUsageTotals",
     "ContradictionItem",
     "ContradictionReport",
     "ContradictionSide",
@@ -31,6 +39,7 @@ __all__ = [
     "DocumentSummary",
     "IndexableUnit",
     "IntelligenceConfig",
+    "IntelligenceStore",
     "QAResponse",
     "RetrievalFilter",
     "RetrievalResult",
@@ -38,4 +47,5 @@ __all__ = [
     "SummaryClaim",
     "TokenUsage",
     "VerificationOutcome",
+    "list_collections",
 ]

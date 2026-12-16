@@ -1,0 +1,648 @@
+"""Comprehensive tests for Developer B IntelligenceStore persistence."""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from core.config import Config
+from core.models import (
+    DocumentRecord,
+    FactRecord,
+    PageRecord,
+    ProcessingCoverage,
+)
+from engines.coverage import CoverageSummary
+from intelligence.config import IntelligenceConfig
+from intelligence.schemas import (
+    CitationRef,
+    CollectionSummaryReport,
+    ContradictionItem,
+    ContradictionReport,
+    ContradictionSide,
+    DocumentSummary,
+    SummaryClaim,
+    TokenUsage,
+    VerificationOutcome,
+)
+from intelligence.store import (
+    ApiUsageEntry,
+    IntelligenceStore,
+    list_collections,
+)
+from repository.database import _connect
+from repository.sqlite import PageBundle, SqliteCollectionReader, SqliteRepository
+
+
+@pytest.fixture
+def store_env(tmp_path: Path):
+    core_cfg = Config(
+        database_path=tmp_path / "db" / "ledis.sqlite3",
+        upload_dir=tmp_path / "uploads",
+        processed_dir=tmp_path / "processed",
+        index_dir=tmp_path / "indexes",
+    )
+    ai_cfg = IntelligenceConfig.from_core(core_cfg)
+    repo = SqliteRepository(core_cfg)
+    store = IntelligenceStore(ai_cfg)
+    return core_cfg, ai_cfg, repo, store
+
+
+def _doc(col: str, doc_id: str, pages: int = 3) -> DocumentRecord:
+    return DocumentRecord(
+        collection_id=col,
+        document_id=doc_id,
+        source_path=f"/tmp/{doc_id}.pdf",
+        page_count=pages,
+    )
+
+
+def _page(col: str, doc_id: str, page_number: int, text: str = "Revenue INR 100 crore") -> PageRecord:
+    return PageRecord(
+        collection_id=col,
+        document_id=doc_id,
+        page_number=page_number,
+        status="processed",
+        text=text,
+        extraction_method="native",
+    )
+
+
+def _fact(
+    col: str,
+    doc_id: str,
+    page_number: int,
+    fact_id: str,
+    *,
+    raw_value: str = "INR 100 crore",
+    normalized_value: str | None = "1000000000",
+    unit: str | None = "INR",
+    metric: str | None = "Revenue",
+    entity: str | None = None,
+    period: str | None = "FY2024-25",
+    condition: str | None = None,
+    extraction_method: str = "deterministic",
+    verification_status: str = "unverified",
+    evidence_text: str | None = None,
+) -> FactRecord:
+    return FactRecord(
+        collection_id=col,
+        document_id=doc_id,
+        page_number=page_number,
+        fact_id=fact_id,
+        evidence_text=evidence_text or f"{metric or 'Item'}: {raw_value}",
+        raw_value=raw_value,
+        normalized_value=normalized_value,
+        unit=unit,
+        metric=metric,
+        entity=entity,
+        period=period,
+        condition=condition,
+        extraction_method=extraction_method,
+        verification_status=verification_status,
+    )
+
+
+def _outcome(
+    col: str,
+    doc_id: str,
+    page_number: int,
+    fact_id: str,
+    *,
+    status: str = "verified",
+    method: str = "deterministic_check",
+    rationale: str = "Exact match on source page.",
+    page_hash: str = "phash_1",
+) -> VerificationOutcome:
+    return VerificationOutcome(
+        collection_id=col,
+        document_id=doc_id,
+        page_number=page_number,
+        fact_id=fact_id,
+        status=status,
+        method=method,
+        rationale=rationale,
+        page_hash=page_hash,
+    )
+
+
+def _summary_report(col: str, fingerprint: str = "fp_1") -> CollectionSummaryReport:
+    cov = ProcessingCoverage(
+        documents_total=1,
+        documents_without_page_count=0,
+        pages_total=2,
+        pages_processed=2,
+        pages_failed=0,
+    )
+    cov_sum = CoverageSummary(
+        coverage=cov,
+        full_pages=2,
+        partial_pages=0,
+        document_errors=0,
+        full_success_rate=1.0,
+        processed_rate=1.0,
+        attempted_rate=1.0,
+    )
+    cit = CitationRef(
+        collection_id=col,
+        document_id="d1",
+        page_number=1,
+        quote="Revenue INR 100 crore",
+        verified_on_page=True,
+    )
+    claim = SummaryClaim(text="Revenue was INR 100 crore.", citations=(cit,))
+    doc_sum = DocumentSummary(
+        collection_id=col,
+        document_id="d1",
+        display_name="report.pdf",
+        claims=(claim,),
+        coverage_note="All pages processed.",
+    )
+    return CollectionSummaryReport(
+        collection_id=col,
+        corpus_fingerprint=fingerprint,
+        coverage_summary=cov_sum,
+        executive_claims=(claim,),
+        documents=(doc_sum,),
+        usage=TokenUsage(
+            prompt_tokens=100,
+            completion_tokens=40,
+            total_tokens=140,
+            estimated_cost_usd=0.002,
+            model="gpt-4o-mini",
+        ),
+    )
+
+
+def _contradiction_report(col: str, fingerprint: str = "fp_1") -> ContradictionReport:
+    side_a = ContradictionSide(
+        document_id="d1",
+        page_number=1,
+        fact_id="f1",
+        claim="Margin limit is 5%",
+        evidence_text="Must not exceed 5%",
+        raw_value="must not exceed 5%",
+        normalized_value="5",
+        unit="%",
+        period="FY2024-25",
+        condition="must not exceed",
+    )
+    side_b = ContradictionSide(
+        document_id="d2",
+        page_number=2,
+        fact_id="f2",
+        claim="Margin reported as 7%",
+        evidence_text="Reported margin 7%",
+        raw_value="7%",
+        normalized_value="7",
+        unit="%",
+        period="FY2024-25",
+    )
+    item = ContradictionItem(
+        contradiction_id="con_1",
+        collection_id=col,
+        kind="condition",
+        severity="high",
+        topic="Margin limit",
+        explanation="7% exceeds 5% threshold.",
+        side_a=side_a,
+        side_b=side_b,
+    )
+    return ContradictionReport(
+        collection_id=col,
+        corpus_fingerprint=fingerprint,
+        items=(item,),
+    )
+
+
+def test_database_initialization_wal_and_strict_tables(store_env):
+    core_cfg, ai_cfg, _, store = store_env
+    expected_path = core_cfg.processed_dir / "intelligence.sqlite3"
+    assert store.database_path == expected_path
+    assert store.config == ai_cfg
+    assert expected_path.is_file()
+
+    # Idempotent re-initialization preserves data.
+    store.record_api_usage(
+        "c1",
+        "embeddings",
+        TokenUsage(prompt_tokens=10, completion_tokens=0, total_tokens=10, model="text-embedding-3-small"),
+    )
+    store_reinit = IntelligenceStore(ai_cfg)
+    assert store_reinit.get_api_usage_totals("c1").prompt_tokens == 10
+
+    with closing(_connect(expected_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+
+        tables = {
+            row[1]: row[5]  # (schema, name, type, ncol, wr, strict) in PRAGMA table_list
+            for row in conn.execute("PRAGMA table_list").fetchall()
+            if row[0] == "main" and not row[1].startswith("sqlite_")
+        }
+        expected_tables = {
+            "fact_verifications",
+            "llm_facts",
+            "summaries",
+            "contradictions",
+            "api_usage_log",
+        }
+        assert set(tables) == expected_tables
+        assert all(strict == 1 for strict in tables.values())
+
+        # STRICT type and CHECK enforcement.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO fact_verifications "
+                "(collection_id, fact_id, document_id, page_number, status, method, rationale, page_hash) "
+                "VALUES ('c1', 'f1', 'd1', 'not_an_int', 'verified', 'deterministic_check', 'ok', 'h1')"
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO summaries (collection_id, corpus_fingerprint, payload_json) "
+                "VALUES ('c1', 'fp', '{invalid json}')"
+            )
+
+
+def test_verifications_round_trip_and_collection_isolation(store_env):
+    _, _, _, store = store_env
+    store.save_verifications(
+        "col_a",
+        [
+            _outcome("col_a", "d1", 1, "shared_fid", status="verified", rationale="Matched A"),
+            _outcome("col_a", "d1", 2, "f2", status="rejected", rationale="Mismatch"),
+        ],
+    )
+    store.save_verifications(
+        "col_b",
+        [
+            _outcome("col_b", "d1", 1, "shared_fid", status="unverified", rationale="Pending B"),
+        ],
+    )
+
+    # Upsert update for col_a without affecting col_b.
+    store.save_verifications(
+        "col_a",
+        [_outcome("col_a", "d1", 1, "shared_fid", status="rejected", method="llm_check", rationale="Updated A")],
+    )
+
+    res_a = store.get_verifications("col_a")
+    res_b = store.get_verifications("col_b")
+    assert set(res_a) == {"shared_fid", "f2"}
+    assert res_a["shared_fid"].status == "rejected"
+    assert res_a["shared_fid"].method == "llm_check"
+    assert res_b["shared_fid"].status == "unverified"
+    assert res_b["shared_fid"].rationale == "Pending B"
+    assert store.get_verifications("col_missing") == {}
+
+
+def test_llm_facts_round_trip_isolation_and_duplicate_handling(store_env):
+    _, _, _, store = store_env
+    f_a1 = _fact(
+        "col_a",
+        "d1",
+        1,
+        "llm_1",
+        entity="Acme Corp",
+        extraction_method="llm",
+        evidence_text="Acme Corp revenue reached INR 100 crore.",
+    )
+    f_b1 = _fact(
+        "col_b",
+        "d1",
+        1,
+        "llm_1",
+        raw_value="USD 50 million",
+        normalized_value="50000000",
+        unit="USD",
+        entity="Beta Ltd",
+        extraction_method="llm",
+    )
+
+    store.save_llm_facts("col_a", [f_a1], page_hashes={("d1", 1): "hash_p1"})
+    store.save_llm_facts("col_b", [f_b1])
+
+    loaded_a = list(store.iter_llm_facts("col_a"))
+    loaded_b = list(store.iter_llm_facts("col_b"))
+    assert loaded_a == [f_a1]
+    assert loaded_b == [f_b1]
+
+    # Idempotent re-save of identical FactRecord succeeds.
+    store.save_llm_facts("col_a", [f_a1])
+    assert list(store.iter_llm_facts("col_a")) == [f_a1]
+
+    # Conflicting duplicate ID against DB is rejected.
+    conflicting = f_a1.model_copy(update={"raw_value": "INR 999 crore"})
+    with pytest.raises(ValueError, match="Conflicting existing fact"):
+        store.save_llm_facts("col_a", [conflicting])
+
+    # Conflicting duplicate ID inside same batch is rejected.
+    with pytest.raises(ValueError, match="Conflicting duplicate fact_id"):
+        store.save_llm_facts(
+            "col_a",
+            [
+                _fact("col_a", "d1", 2, "dup_id", raw_value="10", extraction_method="llm"),
+                _fact("col_a", "d1", 2, "dup_id", raw_value="20", extraction_method="llm"),
+            ],
+        )
+
+
+def test_iter_merged_facts_overlay_filtering_and_preservation(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_1", "d1", 2), _doc("col_1", "d2", 1)])
+    repo.replace_page_bundle(
+        PageBundle(
+            page=_page("col_1", "d1", 1),
+            facts=(
+                _fact("col_1", "d1", 1, "det_1", raw_value="INR 100 crore", normalized_value="1000000000"),
+                _fact("col_1", "d1", 1, "det_2", raw_value="18.5%", normalized_value="18.5", unit="%", metric="Margin"),
+            ),
+        )
+    )
+    repo.replace_page_bundle(
+        PageBundle(
+            page=_page("col_1", "d2", 1),
+            facts=(
+                _fact("col_1", "d2", 1, "det_3", raw_value="must not exceed 5%", normalized_value="5", unit="%", condition="must not exceed"),
+            ),
+        )
+    )
+
+    llm_d1 = _fact(
+        "col_1",
+        "d1",
+        2,
+        "llm_1",
+        raw_value="25 MW",
+        normalized_value="25",
+        unit="MW",
+        metric="Capacity",
+        entity="Plant X",
+        period="FY2025",
+        condition="at least",
+        extraction_method="llm",
+        evidence_text="Plant X capacity at least 25 MW in FY2025.",
+    )
+    llm_d2_rej = _fact(
+        "col_1",
+        "d2",
+        1,
+        "llm_2",
+        raw_value="USD 99",
+        normalized_value="99",
+        unit="USD",
+        extraction_method="llm",
+    )
+    # Also save a duplicate fact_id matching det_1 to prove iter_merged_facts skips duplicate IDs.
+    dup_det = _fact("col_1", "d1", 1, "det_1", raw_value="INR 100 crore", normalized_value="1000000000")
+    store.save_llm_facts("col_1", [llm_d1, llm_d2_rej, dup_det])
+
+    # Verify det_1, reject det_3 and llm_2; leave det_2 and llm_1 without overlay (must stay unverified).
+    store.save_verifications(
+        "col_1",
+        [
+            _outcome("col_1", "d1", 1, "det_1", status="verified"),
+            _outcome("col_1", "d2", 1, "det_3", status="rejected"),
+            _outcome("col_1", "d2", 1, "llm_2", status="rejected", method="llm_check"),
+        ],
+    )
+
+    reader = SqliteCollectionReader("col_1", config=core_cfg)
+    merged_all = list(store.iter_merged_facts(reader))
+    assert [f.fact_id for f in merged_all] == ["det_1", "det_2", "det_3", "llm_1", "llm_2"]
+
+    by_id = {f.fact_id: f for f in merged_all}
+    assert by_id["det_1"].verification_status == "verified"
+    assert by_id["det_2"].verification_status == "unverified"
+    assert by_id["det_3"].verification_status == "rejected"
+    assert by_id["llm_1"].verification_status == "unverified"
+    assert by_id["llm_2"].verification_status == "rejected"
+
+    # Original fields preserved verbatim.
+    assert by_id["det_1"].raw_value == "INR 100 crore"
+    assert by_id["det_1"].normalized_value == "1000000000"
+    assert by_id["det_1"].evidence_text == "Revenue: INR 100 crore"
+    assert by_id["det_1"].page_number == 1
+    assert by_id["llm_1"].entity == "Plant X"
+    assert by_id["llm_1"].condition == "at least"
+
+    # Document filtering.
+    d1_only = list(store.iter_merged_facts(reader, document_id="d1"))
+    assert [f.fact_id for f in d1_only] == ["det_1", "det_2", "llm_1"]
+
+    # Rejected-fact filtering.
+    accepted_only = list(store.iter_merged_facts(reader, include_rejected=False))
+    assert [f.fact_id for f in accepted_only] == ["det_1", "det_2", "llm_1"]
+
+    # Original ledis.sqlite3 deterministic facts remain unverified.
+    assert all(f.verification_status == "unverified" for f in reader.iter_facts())
+
+
+def test_iter_merged_facts_streams_across_multiple_batches(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_stream", "d1", 1)])
+    many_facts = tuple(
+        _fact("col_stream", "d1", 1, f"f_{i:04d}", raw_value=str(i), normalized_value=str(i), unit=None)
+        for i in range(300)
+    )
+    repo.replace_page_bundle(PageBundle(page=_page("col_stream", "d1", 1), facts=many_facts))
+    store.save_verifications(
+        "col_stream",
+        [_outcome("col_stream", "d1", 1, "f_0299", status="verified")],
+    )
+
+    reader = SqliteCollectionReader("col_stream", config=core_cfg)
+    merged = list(store.iter_merged_facts(reader))
+    assert len(merged) == 300
+    assert merged[0].verification_status == "unverified"
+    assert merged[-1].verification_status == "verified"
+
+
+def test_summary_and_contradiction_round_trip_and_upsert(store_env):
+    _, _, _, store = store_env
+    assert store.get_summary("col_a") is None
+    assert store.get_contradictions("col_a") is None
+
+    s1 = _summary_report("col_a", fingerprint="fp_1")
+    s2 = _summary_report("col_a", fingerprint="fp_2")
+    s_other = _summary_report("col_b", fingerprint="fp_b")
+    store.save_summary(s1)
+    store.save_summary(s2)
+    store.save_summary(s_other)
+
+    assert store.get_summary("col_a") == s2
+    assert store.get_summary("col_b") == s_other
+
+    c1 = _contradiction_report("col_a", fingerprint="fp_1")
+    c2 = _contradiction_report("col_a", fingerprint="fp_2")
+    c_other = _contradiction_report("col_b", fingerprint="fp_b")
+    store.save_contradictions(c1)
+    store.save_contradictions(c2)
+    store.save_contradictions(c_other)
+
+    assert store.get_contradictions("col_a") == c2
+    assert store.get_contradictions("col_b") == c_other
+
+
+def test_api_usage_logging_and_aggregation(store_env):
+    _, _, _, store = store_env
+    empty_totals = store.get_api_usage_totals("col_empty")
+    assert empty_totals.request_count == 0
+    assert empty_totals.total_tokens == 0
+    assert empty_totals.estimated_cost_usd == 0.0
+
+    row_id = store.record_api_usage(
+        "col_a",
+        "embeddings",
+        TokenUsage(
+            prompt_tokens=200,
+            completion_tokens=0,
+            total_tokens=200,
+            estimated_cost_usd=0.001,
+            model="text-embedding-3-small",
+        ),
+    )
+    assert row_id >= 1
+
+    store.save_api_usage(
+        [
+            ApiUsageEntry(
+                collection_id="col_a",
+                operation="summarization",
+                model="gpt-4o-mini",
+                prompt_tokens=500,
+                completion_tokens=150,
+                estimated_cost_usd=0.004,
+            ),
+            ApiUsageEntry(
+                collection_id="col_b",
+                operation="qa",
+                model="gpt-4o-mini",
+                prompt_tokens=900,
+                completion_tokens=100,
+                estimated_cost_usd=0.01,
+            ),
+        ]
+    )
+
+    entries_a = list(store.iter_api_usage("col_a"))
+    assert len(entries_a) == 2
+    assert [e.operation for e in entries_a] == ["embeddings", "summarization"]
+
+    totals_a = store.get_api_usage_totals("col_a")
+    assert totals_a.request_count == 2
+    assert totals_a.prompt_tokens == 700
+    assert totals_a.completion_tokens == 150
+    assert totals_a.total_tokens == 850
+    assert totals_a.estimated_cost_usd == pytest.approx(0.005)
+
+    totals_b = store.get_api_usage_totals("col_b")
+    assert totals_b.request_count == 1
+    assert totals_b.total_tokens == 1000
+
+
+def test_atomic_rollback_on_failed_batches_and_empty_inputs(store_env):
+    _, _, _, store = store_env
+    # Empty inputs are safe no-ops.
+    store.save_verifications("col_a", [])
+    store.save_llm_facts("col_a", [])
+    store.save_api_usage([])
+
+    # Seed valid initial records.
+    initial_v = _outcome("col_a", "d1", 1, "f_keep", status="verified")
+    initial_f = _fact("col_a", "d1", 1, "llm_keep", extraction_method="llm")
+    store.save_verifications("col_a", [initial_v])
+    store.save_llm_facts("col_a", [initial_f])
+
+    # Verification batch fails on mismatched collection_id -> nothing saved.
+    with pytest.raises(ValueError, match="belongs to"):
+        store.save_verifications(
+            "col_a",
+            [
+                _outcome("col_a", "d1", 1, "f_new", status="rejected"),
+                _outcome("col_b", "d1", 1, "f_bad", status="verified"),
+            ],
+        )
+    assert set(store.get_verifications("col_a")) == {"f_keep"}
+
+    # LLM fact batch fails mid-transaction on conflict with llm_keep -> f_new rolled back too.
+    with pytest.raises(ValueError, match="Conflicting existing fact"):
+        store.save_llm_facts(
+            "col_a",
+            [
+                _fact("col_a", "d1", 1, "llm_new", extraction_method="llm"),
+                initial_f.model_copy(update={"raw_value": "CHANGED"}),
+            ],
+        )
+    assert [f.fact_id for f in store.iter_llm_facts("col_a")] == ["llm_keep"]
+
+
+def test_concurrent_writes_are_thread_safe(store_env):
+    _, ai_cfg, _, store = store_env
+
+    def worker(idx: int) -> None:
+        local_store = IntelligenceStore(ai_cfg)
+        local_store.save_verifications(
+            "col_concurrent",
+            [_outcome("col_concurrent", "d1", 1, f"f_{idx}", status="verified")],
+        )
+        local_store.save_llm_facts(
+            "col_concurrent",
+            [_fact("col_concurrent", "d1", 1, f"llm_{idx}", extraction_method="llm")],
+        )
+        local_store.record_api_usage(
+            "col_concurrent",
+            "qa",
+            TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15, estimated_cost_usd=0.001, model="gpt-4o-mini"),
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(worker, range(24)))
+
+    assert len(store.get_verifications("col_concurrent")) == 24
+    assert len(list(store.iter_llm_facts("col_concurrent"))) == 24
+    assert store.get_api_usage_totals("col_concurrent").request_count == 24
+
+
+def test_original_ledis_database_remains_untouched(store_env):
+    core_cfg, ai_cfg, repo, store = store_env
+
+    # Empty/missing DB check for list_collections.
+    repo.upsert_documents([_doc("col_orig", "d1", 1)])
+    repo.replace_page_bundle(
+        PageBundle(
+            page=_page("col_orig", "d1", 1),
+            facts=(_fact("col_orig", "d1", 1, "f1"),),
+        )
+    )
+
+    before_sha = hashlib.sha256(core_cfg.database_path.read_bytes()).hexdigest()
+
+    collections = list_collections(ai_cfg)
+    assert len(collections) == 1
+    assert collections[0].collection_id == "col_orig"
+    assert collections[0].documents_total == 1
+    assert collections[0].pages_processed == 1
+    assert collections[0].pages_failed == 0
+
+    reader = SqliteCollectionReader("col_orig", config=core_cfg)
+    store.save_verifications("col_orig", [_outcome("col_orig", "d1", 1, "f1", status="verified")])
+    store.save_llm_facts("col_orig", [_fact("col_orig", "d1", 1, "llm_1", extraction_method="llm")])
+    store.save_summary(_summary_report("col_orig"))
+    store.save_contradictions(_contradiction_report("col_orig"))
+    store.record_api_usage(
+        "col_orig",
+        "qa",
+        TokenUsage(prompt_tokens=50, completion_tokens=20, total_tokens=70, model="gpt-4o-mini"),
+    )
+    merged = list(store.iter_merged_facts(reader))
+    assert len(merged) == 2
+
+    after_sha = hashlib.sha256(core_cfg.database_path.read_bytes()).hexdigest()
+    assert after_sha == before_sha
+    assert list(reader.iter_facts())[0].verification_status == "unverified"
