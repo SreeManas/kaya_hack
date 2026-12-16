@@ -27,12 +27,16 @@ class IntelligenceConfig(Contract):
     max_tokens_per_collection: int = Field(default=2_000_000, ge=0)
     max_cost_usd_per_collection: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     rrf_k: int = Field(default=60, ge=1)
+    vector_rrf_weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
+    bm25_rrf_weight: float = Field(default=1.0, ge=0.0, allow_inf_nan=False)
     default_top_k: int = Field(default=8, ge=1)
 
     @model_validator(mode="after")
     def validate_backoff_bounds(self) -> Self:
         if self.llm_max_backoff_seconds < self.llm_base_backoff_seconds:
             raise ValueError("llm_max_backoff_seconds must be >= llm_base_backoff_seconds")
+        if self.vector_rrf_weight + self.bm25_rrf_weight <= 0.0:
+            raise ValueError("vector_rrf_weight + bm25_rrf_weight must be > 0")
         return self
 
     @classmethod

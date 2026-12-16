@@ -1,5 +1,20 @@
 """Developer B intelligence, retrieval, analysis, and evidence-grounded Q&A contracts."""
 
+from intelligence.bm25_index import (
+    BM25_INDEX_FORMAT_VERSION,
+    BM25_TOKENIZER_VERSION,
+    BM25CollectionIndex,
+    BM25IndexCompatibilityError,
+    BM25IndexConflictError,
+    BM25IndexError,
+    BM25IndexNotFoundError,
+    CorruptBM25IndexError,
+    build_or_load_bm25_index,
+    collection_bm25_index_dir,
+    search_bm25_index,
+    tokenize_for_bm25,
+    tokenize_query_for_bm25,
+)
 from intelligence.config import IntelligenceConfig
 from intelligence.embeddings import (
     KNOWN_EMBEDDING_DIMENSIONS,
@@ -12,6 +27,15 @@ from intelligence.embeddings import (
     generate_embeddings,
     normalize_embeddings,
     resolve_embedding_dimension,
+)
+from intelligence.hybrid_retrieval import (
+    FusedCandidate,
+    HybridRetrievalError,
+    HybridRetriever,
+    RetrievalMode,
+    fuse_ranked_hits,
+    hydrate_fused_candidates,
+    retrieve_evidence,
 )
 from intelligence.llm_client import (
     ChatGenerationResult,
@@ -28,6 +52,7 @@ from intelligence.llm_client import (
     OpenAIStructuredOutputError,
 )
 from intelligence.schemas import (
+    BM25SearchHit,
     CitationRef,
     CollectionSummary,
     CollectionSummaryReport,
@@ -53,6 +78,7 @@ from intelligence.vector_index import (
     ActiveGenerationPointer,
     AddEmbeddingsResult,
     CorruptVectorIndexError,
+    StaleVectorIndexWriteError,
     VectorChunkMetadata,
     VectorCollectionIndex,
     VectorIndexCompatibilityError,
@@ -81,6 +107,14 @@ from intelligence.store import (
 
 __all__ = [
     "ApiUsageEntry",
+    "BM25_INDEX_FORMAT_VERSION",
+    "BM25_TOKENIZER_VERSION",
+    "BM25CollectionIndex",
+    "BM25IndexCompatibilityError",
+    "BM25IndexConflictError",
+    "BM25IndexError",
+    "BM25IndexNotFoundError",
+    "BM25SearchHit",
     "BudgetExceededError",
     "BudgetReservation",
     "ChatGenerationResult",
@@ -91,8 +125,12 @@ __all__ = [
     "ContradictionItem",
     "ContradictionReport",
     "ContradictionSide",
+    "CorruptBM25IndexError",
     "DocumentDisplayInfo",
     "DocumentSummary",
+    "FusedCandidate",
+    "HybridRetrievalError",
+    "HybridRetriever",
     "KNOWN_EMBEDDING_DIMENSIONS",
     "LEGACY_VECTOR_INDEX_FORMAT_VERSION",
     "ActiveGenerationPointer",
@@ -123,8 +161,10 @@ __all__ = [
     "OpenAIStructuredOutputError",
     "QAResponse",
     "RetrievalFilter",
+    "RetrievalMode",
     "RetrievalResult",
     "RetrievedEvidence",
+    "StaleVectorIndexWriteError",
     "SummaryClaim",
     "TokenUsage",
     "VECTOR_ACTIVE_POINTER_VERSION",
@@ -138,13 +178,21 @@ __all__ = [
     "VectorIndexNotFoundError",
     "VectorSearchHit",
     "VerificationOutcome",
+    "build_or_load_bm25_index",
     "build_or_load_vector_index",
+    "collection_bm25_index_dir",
     "collection_vector_index_dir",
     "compute_corpus_fingerprint",
     "fetch_source_page",
+    "fuse_ranked_hits",
     "generate_embeddings",
+    "hydrate_fused_candidates",
     "list_collections",
     "normalize_embeddings",
     "resolve_embedding_dimension",
+    "retrieve_evidence",
+    "search_bm25_index",
     "search_vector_index",
+    "tokenize_for_bm25",
+    "tokenize_query_for_bm25",
 ]

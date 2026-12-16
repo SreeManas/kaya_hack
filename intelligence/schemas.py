@@ -68,6 +68,22 @@ class VectorSearchHit(PageSource):
     page_status: Literal["processed", "failed", "missing"] = "processed"
 
 
+class BM25SearchHit(PageSource):
+    """Ranked SQLite FTS5 BM25 keyword search hit retaining permanent chunk identity."""
+
+    chunk_id: NonBlank
+    chunk_index: Count
+    source_id: NonBlank
+    source_type: Literal["chunk", "table"] = "chunk"
+    bm25_score: float = Field(allow_inf_nan=False)
+    score: float = Field(ge=0.0, allow_inf_nan=False)
+    rank: PageNumber
+    snippet: NonBlank
+    extraction_method: NonBlank | None = None
+    is_partial_page: bool = False
+    page_status: Literal["processed", "failed", "missing"] = "processed"
+
+
 class RetrievalFilter(Contract):
     """Metadata constraints applied during vector, keyword, and hybrid retrieval."""
 
@@ -89,13 +105,24 @@ class RetrievedEvidence(PageSource):
 
     source_id: NonBlank
     source_type: Literal["chunk", "table"]
+    chunk_index: Count | None = None
     snippet: NonBlank
     page_text: str = ""
     rrf_score: float = Field(ge=0.0, allow_inf_nan=False)
     vector_rank: PageNumber | None = None
     bm25_rank: PageNumber | None = None
+    extraction_method: NonBlank | None = None
     is_partial_page: bool = False
-    page_status: Literal["processed", "failed"]
+    page_status: Literal["processed", "failed", "missing"]
+    source_page_verified: bool = False
+
+    @model_validator(mode="after")
+    def validate_source_verification(self) -> Self:
+        if self.page_status != "processed" and self.source_page_verified:
+            raise ValueError(
+                f"Cannot mark evidence source_page_verified=True when page_status={self.page_status!r}"
+            )
+        return self
 
 
 class RetrievalResult(Contract):
@@ -106,6 +133,10 @@ class RetrievalResult(Contract):
     hits: tuple[RetrievedEvidence, ...] = ()
     index_stale: bool = False
     corpus_fingerprint: NonBlank
+    mode: Literal["hybrid", "vector", "bm25"] = "hybrid"
+    degraded: bool = False
+    engine_errors: tuple[NonBlank, ...] = ()
+    warnings: tuple[NonBlank, ...] = ()
 
     @model_validator(mode="after")
     def validate_collection_isolation(self) -> Self:
