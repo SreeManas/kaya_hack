@@ -34,6 +34,8 @@ from intelligence.schemas import (
 )
 from intelligence.store import (
     ApiUsageEntry,
+    BudgetExceededError,
+    BudgetReservation,
     CollectionUsageTotals,
     IntelligenceStore,
     list_collections,
@@ -41,6 +43,8 @@ from intelligence.store import (
 
 __all__ = [
     "ApiUsageEntry",
+    "BudgetExceededError",
+    "BudgetReservation",
     "ChatGenerationResult",
     "CitationRef",
     "CollectionSummary",

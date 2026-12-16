@@ -6,6 +6,7 @@ import hashlib
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ from intelligence.schemas import (
 )
 from intelligence.store import (
     ApiUsageEntry,
+    BudgetExceededError,
     IntelligenceStore,
     compute_page_hash,
     list_collections,
@@ -252,6 +254,7 @@ def test_database_initialization_wal_and_strict_tables(store_env):
             "summaries",
             "contradictions",
             "api_usage_log",
+            "api_usage_reservations",
         }
         assert set(tables) == expected_tables
         assert all(strict == 1 for strict in tables.values())
@@ -960,3 +963,181 @@ def test_resaving_identical_llm_fact_does_not_refresh_stale_hash(store_env):
     assert merged_after_replace == [reextracted]
     assert merged_after_replace[0].verification_status == "unverified"
     assert not store.find_stale_facts(reader).has_stale_artifacts
+
+
+def test_unknown_vs_zero_token_usage_persistence_and_budget_reservations(store_env):
+    _, _, _, store = store_env
+
+    # 1) Actual zero token usage vs omitted/unknown usage
+    store.record_api_usage(
+        "col_zero",
+        "qa",
+        TokenUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0, estimated_cost_usd=0.0, model="gpt-4o-mini"),
+    )
+    totals_zero = store.get_api_usage_totals("col_zero")
+    assert totals_zero.request_count == 1
+    assert totals_zero.total_tokens == 0
+    assert totals_zero.unknown_usage_count == 0
+    entries_zero = list(store.iter_api_usage("col_zero"))
+    assert entries_zero[0].usage_known is True
+    assert entries_zero[0].prompt_tokens == 0
+
+    store.record_api_usage("col_unk", "qa", None, model="gpt-4o-mini", usage_known=False, cost_known=False)
+    totals_unk = store.get_api_usage_totals("col_unk")
+    assert totals_unk.request_count == 1
+    assert totals_unk.total_tokens == 0
+    assert totals_unk.unknown_usage_count == 1
+    assert totals_unk.unknown_cost_count == 1
+    entries_unk = list(store.iter_api_usage("col_unk"))
+    assert entries_unk[0].usage_known is False
+    assert entries_unk[0].prompt_tokens is None
+    assert entries_unk[0].completion_tokens is None
+    assert entries_unk[0].estimated_cost_usd is None
+
+    # Unknown usage blocks subsequent admission under token budget
+    with pytest.raises(BudgetExceededError, match="unknown token usage"):
+        store.reserve_budget("col_unk", "qa", "gpt-4o-mini", requested_max_output_tokens=100, max_tokens=1000)
+
+    # 2) Reservation admission, collection isolation, release, reconciliation, and expiry recovery
+    t0 = datetime(2026, 12, 17, 1, 0, 0, tzinfo=timezone.utc)
+    r1 = store.reserve_budget(
+        "col_res",
+        "qa",
+        "gpt-4o-mini",
+        requested_max_output_tokens=600,
+        max_tokens=1000,
+        ttl_seconds=30.0,
+        now=t0,
+    )
+    assert len(store.get_active_reservations("col_res")) == 1
+
+    # Second concurrent reservation exceeding remaining 400 tokens fails atomically
+    with pytest.raises(BudgetExceededError, match="insufficient remaining token budget"):
+        store.reserve_budget(
+            "col_res",
+            "qa",
+            "gpt-4o-mini",
+            requested_max_output_tokens=500,
+            max_tokens=1000,
+            ttl_seconds=30.0,
+            now=t0,
+        )
+    assert len(store.get_active_reservations("col_res")) == 1
+
+    # Collection B is completely isolated from Collection A reservations
+    r_other = store.reserve_budget(
+        "col_other",
+        "qa",
+        "gpt-4o-mini",
+        requested_max_output_tokens=900,
+        max_tokens=1000,
+        ttl_seconds=30.0,
+        now=t0,
+    )
+    assert store.release_reservation(r_other.reservation_id, "col_other") is True
+    assert store.get_active_reservations("col_other") == ()
+
+    # Reconciling r1 with actual 250 tokens frees remaining 750 tokens
+    store.reconcile_reservation(
+        r1.reservation_id,
+        "col_res",
+        "qa",
+        "gpt-4o-mini",
+        prompt_tokens=200,
+        completion_tokens=50,
+        estimated_cost_usd=None,
+        usage_known=True,
+        cost_known=False,
+    )
+    assert store.get_active_reservations("col_res") == ()
+    assert store.get_api_usage_totals("col_res").total_tokens == 250
+
+    # Simulate crashed process leaving an abandoned reservation; expires after TTL
+    r_crashed = store.reserve_budget(
+        "col_res",
+        "qa",
+        "gpt-4o-mini",
+        requested_max_output_tokens=700,
+        max_tokens=1000,
+        ttl_seconds=10.0,
+        now=t0,
+    )
+    assert len(store.get_active_reservations("col_res")) == 1
+    with pytest.raises(BudgetExceededError):
+        store.reserve_budget(
+            "col_res",
+            "qa",
+            "gpt-4o-mini",
+            requested_max_output_tokens=100,
+            max_tokens=1000,
+            ttl_seconds=10.0,
+            now=t0 + timedelta(seconds=5),
+        )
+    # After TTL passes, next reserve_budget expires abandoned reservation and admits new request
+    r_recovered = store.reserve_budget(
+        "col_res",
+        "qa",
+        "gpt-4o-mini",
+        requested_max_output_tokens=500,
+        max_tokens=1000,
+        ttl_seconds=10.0,
+        now=t0 + timedelta(seconds=11),
+    )
+    active_ids = {r.reservation_id for r in store.get_active_reservations("col_res")}
+    assert active_ids == {r_recovered.reservation_id}
+    assert r_crashed.reservation_id not in active_ids
+
+    # Reconciling unknown/released reservation fails cleanly without inserting usage
+    with pytest.raises(ValueError, match="Unknown or released"):
+        store.reconcile_reservation(
+            "nonexistent_res",
+            "col_res",
+            "qa",
+            "gpt-4o-mini",
+            prompt_tokens=10,
+            completion_tokens=10,
+            estimated_cost_usd=0.0,
+            usage_known=True,
+            cost_known=True,
+        )
+    assert store.get_api_usage_totals("col_res").request_count == 1
+
+
+def test_legacy_api_usage_log_migration_and_rollback(tmp_path):
+    core_cfg = Config(
+        database_path=tmp_path / "db" / "ledis.sqlite3",
+        processed_dir=tmp_path / "processed",
+    )
+    ai_cfg = IntelligenceConfig.from_core(core_cfg)
+    db_path = core_cfg.processed_dir / "intelligence.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Simulate pre-B1.4 api_usage_log table without usage_known / cost_known columns.
+    with closing(_connect(db_path)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(
+            """
+            CREATE TABLE api_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                estimated_cost_usd REAL NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            ) STRICT;
+            INSERT INTO api_usage_log (collection_id, operation, model, prompt_tokens, completion_tokens, estimated_cost_usd)
+            VALUES ('col_legacy', 'qa', 'gpt-4o-mini', 100, 25, 0.002);
+            """
+        )
+
+    store = IntelligenceStore(ai_cfg)
+    totals = store.get_api_usage_totals("col_legacy")
+    assert totals.request_count == 1
+    assert totals.total_tokens == 125
+    assert totals.unknown_usage_count == 0
+
+    # New unknown-usage row can now be inserted cleanly after migration.
+    store.record_api_usage("col_legacy", "qa", None, model="gpt-4o-mini", usage_known=False, cost_known=False)
+    assert store.get_api_usage_totals("col_legacy").unknown_usage_count == 1

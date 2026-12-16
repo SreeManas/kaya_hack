@@ -7,4 +7,4 @@ Pillow>=10
 pytest>=8,<10
 
 # Developer B AI client.
-openai>=1.60,<3
+openai>=2.36.0,<3

@@ -295,49 +295,51 @@ def test_token_cost_accounting_and_store_persistence_and_failure_resilience(tmp_
     )
     client = OpenAIClient(cfg, store=store, pricing=pricing, client=fake_sdk)
 
-    res = asyncio.run(
-        client.generate(
+    async def _run_budget_calls():
+        res = await client.generate(
             system_prompt="sys",
             user_prompt="q",
             collection_id="col_1",
             operation="qa",
         )
-    )
-    expected_cost = (1000 * 0.15 + 200 * 0.60) / 1_000_000.0
-    assert res.cost_known is True
-    assert res.estimated_cost_usd == pytest.approx(expected_cost)
+        expected_cost = (1000 * 0.15 + 200 * 0.60) / 1_000_000.0
+        assert res.cost_known is True
+        assert res.estimated_cost_usd == pytest.approx(expected_cost)
 
-    totals = store.get_api_usage_totals("col_1")
-    assert totals.request_count == 1
-    assert totals.prompt_tokens == 1000
-    assert totals.completion_tokens == 200
-    assert totals.total_tokens == 1200
-    assert totals.estimated_cost_usd == pytest.approx(expected_cost)
+        totals = store.get_api_usage_totals("col_1")
+        assert totals.request_count == 1
+        assert totals.prompt_tokens == 1000
+        assert totals.completion_tokens == 200
+        assert totals.total_tokens == 1200
+        assert totals.estimated_cost_usd == pytest.approx(expected_cost)
+
+        # Second call consumes another 1200 tokens (total 2400 >= 1500).
+        await client.generate(system_prompt="sys", user_prompt="q", collection_id="col_1", operation="qa")
+        with pytest.raises(OpenAIBudgetExceededError, match="token budget"):
+            await client.generate(system_prompt="sys", user_prompt="q", collection_id="col_1", operation="qa")
+
+    asyncio.run(_run_budget_calls())
 
     # Usage persistence failure does not discard successful response or leak API key.
     def failing_record(*args, **kwargs):
         raise RuntimeError("sqlite locked with sk-test-secret-key-1234567890")
 
     store_failing = IntelligenceStore(cfg)
-    store_failing.record_api_usage = failing_record  # type: ignore[method-assign]
+    store_failing.reconcile_reservation = failing_record  # type: ignore[method-assign]
     client_resilient = OpenAIClient(cfg, store=store_failing, pricing=pricing, client=fake_sdk)
     with caplog.at_level(logging.WARNING):
         res2 = asyncio.run(
             client_resilient.generate(
                 system_prompt="sys",
                 user_prompt="q",
-                collection_id="col_1",
+                collection_id="col_resilient",
                 operation="qa",
             )
         )
     assert res2.text == "Answer"
     assert "sk-test-secret" not in caplog.text
     assert "[REDACTED]" in caplog.text
-
-    # Pre-flight budget exceeded blocks further requests once persisted total >= budget.
-    asyncio.run(client.generate(system_prompt="sys", user_prompt="q", collection_id="col_1", operation="qa"))
-    with pytest.raises(OpenAIBudgetExceededError, match="token budget"):
-        asyncio.run(client.generate(system_prompt="sys", user_prompt="q", collection_id="col_1", operation="qa"))
+    assert store.get_active_reservations("col_resilient") == ()
 
 
 def test_retries_on_rate_limit_server_and_timeout_errors_with_backoff(tmp_path):
@@ -506,3 +508,232 @@ def test_context_manager_closes_injected_owned_vs_external_client(tmp_path):
         assert external.closed is False
 
     asyncio.run(_run())
+
+
+def test_omitted_usage_vs_actual_zero_usage_and_strict_budget(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=1000)
+    store = IntelligenceStore(cfg)
+
+    # 1) Genuine zero tokens reported by provider
+    sdk_zero = _FakeAsyncOpenAI(
+        create_handler=lambda kw: _fake_completion(content="Zero", prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    )
+    client_zero = OpenAIClient(cfg, store=store, client=sdk_zero)
+    res_zero = asyncio.run(
+        client_zero.generate(system_prompt="sys", user_prompt="u", collection_id="col_zero", max_output_tokens=100)
+    )
+    assert res_zero.usage_known is True
+    assert res_zero.prompt_tokens == 0
+    assert res_zero.completion_tokens == 0
+    assert res_zero.total_tokens == 0
+    assert res_zero.usage is not None
+    assert store.get_api_usage_totals("col_zero").unknown_usage_count == 0
+
+    # 2) Omitted usage metadata -> usage_known=False, no fabricated zeros, blocks further budget calls
+    sdk_omitted = _FakeAsyncOpenAI(
+        create_handler=lambda kw: _fake_completion(content="Unmetered", omit_usage=True)
+    )
+    client_omitted = OpenAIClient(cfg, store=store, client=sdk_omitted)
+
+    async def _run_omitted():
+        res_omitted = await client_omitted.generate(
+            system_prompt="sys", user_prompt="u", collection_id="col_unk", max_output_tokens=100
+        )
+        assert res_omitted.usage_known is False
+        assert res_omitted.prompt_tokens is None
+        assert res_omitted.completion_tokens is None
+        assert res_omitted.total_tokens is None
+        assert res_omitted.estimated_cost_usd is None
+        assert res_omitted.cost_known is False
+        assert res_omitted.usage is None
+
+        totals_unk = store.get_api_usage_totals("col_unk")
+        assert totals_unk.unknown_usage_count == 1
+        assert totals_unk.total_tokens == 0
+        entries_unk = list(store.iter_api_usage("col_unk"))
+        assert len(entries_unk) == 1
+        assert entries_unk[0].usage_known is False
+        assert entries_unk[0].prompt_tokens is None
+
+        # Subsequent request under strict token budget must be blocked
+        with pytest.raises(OpenAIBudgetExceededError, match="unknown token usage"):
+            await client_omitted.generate(
+                system_prompt="sys", user_prompt="u", collection_id="col_unk", max_output_tokens=100
+            )
+
+    asyncio.run(_run_omitted())
+
+
+def test_concurrent_budget_reservations_across_multiple_clients(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=1000, max_concurrency=4)
+    store = IntelligenceStore(cfg)
+
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def waiting_handler(kw):
+        entered.set()
+        await gate.wait()
+        return _fake_completion(content="ok", prompt_tokens=100, completion_tokens=200)
+
+    sdk_a = _FakeAsyncOpenAI(create_handler=waiting_handler)
+    sdk_b = _FakeAsyncOpenAI(create_handler=lambda kw: _fake_completion(content="b", prompt_tokens=50, completion_tokens=50))
+    client_a = OpenAIClient(cfg, store=store, client=sdk_a)
+    client_b = OpenAIClient(cfg, store=store, client=sdk_b)
+
+    async def _run():
+        task_a = asyncio.create_task(
+            client_a.generate(system_prompt="sys", user_prompt="a", collection_id="col_shared", max_output_tokens=600)
+        )
+        await entered.wait()
+        # Active reservation of 600 exists while task_a is in flight.
+        assert len(store.get_active_reservations("col_shared")) == 1
+
+        # Second client sharing the same store cannot reserve another 600 tokens.
+        with pytest.raises(OpenAIBudgetExceededError, match="insufficient remaining token budget"):
+            await client_b.generate(system_prompt="sys", user_prompt="b", collection_id="col_shared", max_output_tokens=600)
+
+        # Unrelated collection B is completely unaffected.
+        res_other_col = await client_b.generate(
+            system_prompt="sys", user_prompt="other", collection_id="col_isolated", max_output_tokens=600
+        )
+        assert res_other_col.text == "b"
+
+        gate.set()
+        res_a = await task_a
+        assert res_a.total_tokens == 300
+        assert store.get_active_reservations("col_shared") == ()
+        assert store.get_api_usage_totals("col_shared").total_tokens == 300
+
+        # After reconciliation (300 used, 700 left), client_b's 600-token request now fits!
+        res_b = await client_b.generate(
+            system_prompt="sys", user_prompt="b2", collection_id="col_shared", max_output_tokens=600
+        )
+        assert res_b.text == "b"
+        assert store.get_api_usage_totals("col_shared").total_tokens == 400
+
+    asyncio.run(_run())
+
+
+def test_reservation_released_on_auth_failure_retry_exhaustion_and_cancellation(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=1000, max_retries=1, base_backoff=0.01, max_backoff=0.05)
+    store = IntelligenceStore(cfg)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    # 1) Auth error releases reservation
+    sdk_auth = _FakeAsyncOpenAI(
+        create_handler=lambda kw: (_ for _ in ()).throw(
+            openai.AuthenticationError("bad key", response=_httpx_response(401), body=None)
+        )
+    )
+    c_auth = OpenAIClient(cfg, store=store, client=sdk_auth, sleep_fn=no_sleep)
+    with pytest.raises(OpenAIAuthenticationError):
+        asyncio.run(c_auth.generate(system_prompt="sys", user_prompt="u", collection_id="col_rel", max_output_tokens=800))
+    assert store.get_active_reservations("col_rel") == ()
+
+    # 2) Retry exhaustion releases reservation
+    sdk_rl = _FakeAsyncOpenAI(
+        create_handler=lambda kw: (_ for _ in ()).throw(
+            openai.RateLimitError("limited", response=_httpx_response(429), body=None)
+        )
+    )
+    c_rl = OpenAIClient(cfg, store=store, client=sdk_rl, sleep_fn=no_sleep)
+    with pytest.raises(OpenAIRateLimitError):
+        asyncio.run(c_rl.generate(system_prompt="sys", user_prompt="u", collection_id="col_rel", max_output_tokens=800))
+    assert store.get_active_reservations("col_rel") == ()
+
+    # 3) Async cancellation during active request propagates and releases reservation
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hang_handler(kw):
+        started.set()
+        await never.wait()
+        return _fake_completion()
+
+    c_cancel = OpenAIClient(cfg, store=store, client=_FakeAsyncOpenAI(create_handler=hang_handler))
+
+    async def _run_cancel():
+        task = asyncio.create_task(
+            c_cancel.generate(system_prompt="sys", user_prompt="u", collection_id="col_rel", max_output_tokens=800)
+        )
+        await started.wait()
+        assert len(store.get_active_reservations("col_rel")) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert store.get_active_reservations("col_rel") == ()
+
+    asyncio.run(_run_cancel())
+
+
+def test_cost_budget_with_known_and_unknown_pricing(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=10_000_000, max_cost_usd=0.005)
+    store = IntelligenceStore(cfg)
+    pricing = {"gpt-4o-mini": ModelPricing(input_cost_per_1m_tokens=1.0, output_cost_per_1m_tokens=2.0)}
+
+    # Unpriced model under strict cost budget is rejected safely
+    c_unpriced = OpenAIClient(cfg, store=store, pricing=None, client=_FakeAsyncOpenAI())
+    with pytest.raises(OpenAIBudgetExceededError, match="unpriced model"):
+        asyncio.run(
+            c_unpriced.generate(system_prompt="sys", user_prompt="u", collection_id="col_cost", max_output_tokens=500)
+        )
+
+    # Priced model reserves output cost (2000 * 2.0 / 1e6 = $0.004 <= $0.005) and rejects 2nd concurrent 2000-token call
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def priced_handler(kw):
+        entered.set()
+        await gate.wait()
+        return _fake_completion(model="gpt-4o-mini", prompt_tokens=1000, completion_tokens=500)  # cost = $0.002
+
+    c_priced = OpenAIClient(cfg, store=store, pricing=pricing, client=_FakeAsyncOpenAI(create_handler=priced_handler))
+
+    async def _run_cost():
+        t1 = asyncio.create_task(
+            c_priced.generate(system_prompt="sys", user_prompt="u1", collection_id="col_cost", max_output_tokens=2000)
+        )
+        await entered.wait()
+        with pytest.raises(OpenAIBudgetExceededError, match="cost budget"):
+            await c_priced.generate(
+                system_prompt="sys", user_prompt="u2", collection_id="col_cost", max_output_tokens=2000
+            )
+        gate.set()
+        res1 = await t1
+        assert res1.estimated_cost_usd == pytest.approx(0.002)
+
+    asyncio.run(_run_cost())
+
+
+def test_event_loop_ownership_and_idempotent_close(tmp_path):
+    cfg = _make_config(tmp_path)
+    owned_client = OpenAIClient(cfg)
+    close_calls = 0
+
+    async def counted_close():
+        nonlocal close_calls
+        close_calls += 1
+
+    owned_client._client.close = counted_close  # type: ignore[method-assign]
+
+    # Bind to loop 1 and test idempotent aclose()
+    async def _loop1():
+        async with owned_client:
+            pass
+        await owned_client.aclose()  # Second close is a safe no-op
+
+    asyncio.run(_loop1())
+    assert close_calls == 1
+    assert owned_client.closed
+
+    # Cross-event-loop reuse is rejected cleanly
+    reusable = OpenAIClient(cfg, client=_FakeAsyncOpenAI())
+    asyncio.run(reusable.generate(system_prompt="sys", user_prompt="loop1"))
+
+    with pytest.raises(OpenAIConfigurationError, match="different event loop"):
+        asyncio.run(reusable.generate(system_prompt="sys", user_prompt="loop2"))
+    with pytest.raises(OpenAIConfigurationError, match="event loop that owns it"):
+        asyncio.run(reusable.aclose())

@@ -8,11 +8,13 @@ import sqlite3
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import chain, islice
 from pathlib import Path
+from typing import Literal, Self
+from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from core.config import Config
 from core.exceptions import DatabaseInitializationError
@@ -73,10 +75,25 @@ CREATE TABLE IF NOT EXISTS api_usage_log (
     collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
     operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
     model TEXT NOT NULL CHECK (length(trim(model)) > 0),
-    prompt_tokens INTEGER NOT NULL CHECK (prompt_tokens >= 0),
-    completion_tokens INTEGER NOT NULL CHECK (completion_tokens >= 0),
-    estimated_cost_usd REAL NOT NULL CHECK (estimated_cost_usd >= 0),
+    prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+    completion_tokens INTEGER CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
+    estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+    usage_known INTEGER NOT NULL DEFAULT 1 CHECK (usage_known IN (0, 1)),
+    cost_known INTEGER NOT NULL DEFAULT 1 CHECK (cost_known IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS api_usage_reservations (
+    reservation_id TEXT PRIMARY KEY CHECK (length(trim(reservation_id)) > 0),
+    collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
+    operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
+    model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+    reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+    reserved_cost_usd REAL NOT NULL CHECK (reserved_cost_usd >= 0),
+    status TEXT NOT NULL CHECK (status IN ('active', 'reconciled', 'released', 'expired')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS idx_verifications_doc
@@ -85,10 +102,17 @@ CREATE INDEX IF NOT EXISTS idx_llm_facts_doc
     ON llm_facts(collection_id, document_id, page_number);
 CREATE INDEX IF NOT EXISTS idx_api_usage_collection
     ON api_usage_log(collection_id, id);
+CREATE INDEX IF NOT EXISTS idx_api_reservations_collection_status
+    ON api_usage_reservations(collection_id, status, expires_at);
 """
 
 _STREAM_BATCH_SIZE = 256
 _PAGE_HASH_CACHE_SIZE = 256
+_DEFAULT_UNBOUNDED_TOKEN_RESERVATION = 1024
+
+
+class BudgetExceededError(RuntimeError):
+    """Collection token or cost budget cannot admit another reservation."""
 
 
 class ApiUsageEntry(Contract):
@@ -98,14 +122,43 @@ class ApiUsageEntry(Contract):
     collection_id: NonBlank
     operation: NonBlank
     model: NonBlank
-    prompt_tokens: Count
-    completion_tokens: Count
-    estimated_cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    prompt_tokens: Count | None = None
+    completion_tokens: Count | None = None
+    estimated_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    usage_known: bool = True
+    cost_known: bool | None = None
     created_at: NonBlank | None = None
+
+    @model_validator(mode="after")
+    def validate_usage_consistency(self) -> Self:
+        if self.usage_known:
+            if self.prompt_tokens is None or self.completion_tokens is None:
+                raise ValueError("Known usage requires prompt_tokens and completion_tokens")
+            resolved_cost_known = (
+                self.estimated_cost_usd is not None
+                if self.cost_known is None
+                else self.cost_known
+            )
+            if resolved_cost_known and self.estimated_cost_usd is None:
+                raise ValueError("Known cost requires estimated_cost_usd")
+            if not resolved_cost_known and self.estimated_cost_usd is not None:
+                raise ValueError("Unknown cost cannot carry an estimated_cost_usd")
+            object.__setattr__(self, "cost_known", resolved_cost_known)
+        else:
+            resolved_cost_known = False if self.cost_known is None else self.cost_known
+            if (
+                self.prompt_tokens is not None
+                or self.completion_tokens is not None
+                or self.estimated_cost_usd is not None
+                or resolved_cost_known
+            ):
+                raise ValueError("Unknown usage must leave token counts, cost, and cost_known unset")
+            object.__setattr__(self, "cost_known", False)
+        return self
 
 
 class CollectionUsageTotals(Contract):
-    """Aggregated token and cost totals for one collection."""
+    """Aggregated known token/cost totals plus unknown-usage counters for one collection."""
 
     collection_id: NonBlank
     request_count: Count
@@ -113,6 +166,21 @@ class CollectionUsageTotals(Contract):
     completion_tokens: Count
     total_tokens: Count
     estimated_cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    unknown_usage_count: Count = 0
+    unknown_cost_count: Count = 0
+
+
+class BudgetReservation(Contract):
+    """Active collection budget reservation persisted in SQLite."""
+
+    reservation_id: NonBlank
+    collection_id: NonBlank
+    operation: NonBlank
+    model: NonBlank
+    reserved_tokens: Count
+    reserved_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    status: Literal["active", "reconciled", "released", "expired"] = "active"
+    expires_at: NonBlank
 
 
 class StaleArtifactReport(Contract):
@@ -258,6 +326,39 @@ class IntelligenceStore:
                     raise sqlite3.DatabaseError("WAL unavailable for intelligence database")
                 with conn:
                     conn.executescript("BEGIN IMMEDIATE;\n" + _INTELLIGENCE_SCHEMA)
+                    cols = {row[1] for row in conn.execute("PRAGMA table_info(api_usage_log)").fetchall()}
+                    if "usage_known" not in cols or "cost_known" not in cols:
+                        conn.executescript(
+                            """
+                            BEGIN IMMEDIATE;
+                            CREATE TABLE api_usage_log_v2 (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
+                                operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
+                                model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+                                prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+                                completion_tokens INTEGER CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
+                                estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+                                usage_known INTEGER NOT NULL DEFAULT 1 CHECK (usage_known IN (0, 1)),
+                                cost_known INTEGER NOT NULL DEFAULT 1 CHECK (cost_known IN (0, 1)),
+                                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                            ) STRICT;
+                            INSERT INTO api_usage_log_v2 (
+                                id, collection_id, operation, model,
+                                prompt_tokens, completion_tokens, estimated_cost_usd,
+                                usage_known, cost_known, created_at
+                            )
+                            SELECT
+                                id, collection_id, operation, model,
+                                prompt_tokens, completion_tokens, estimated_cost_usd,
+                                1, 1, created_at
+                            FROM api_usage_log;
+                            DROP TABLE api_usage_log;
+                            ALTER TABLE api_usage_log_v2 RENAME TO api_usage_log;
+                            CREATE INDEX IF NOT EXISTS idx_api_usage_collection
+                                ON api_usage_log(collection_id, id);
+                            """
+                        )
         except (OSError, sqlite3.Error) as exc:
             raise DatabaseInitializationError(f"Cannot initialize {self._path}: {exc}") from exc
 
@@ -893,11 +994,33 @@ class IntelligenceStore:
         self,
         collection_id: str,
         operation: str,
-        usage: TokenUsage,
+        usage: TokenUsage | None = None,
+        *,
+        model: str | None = None,
+        usage_known: bool = True,
+        cost_known: bool = True,
     ) -> int:
-        """Append a single API usage event for a collection and return its row ID."""
+        """Append a single API usage event (known or unknown) and return its row ID."""
         _require_nonblank(collection_id, "collection_id")
         _require_nonblank(operation, "operation")
+        if usage is not None and not usage_known:
+            raise ValueError("Cannot pass TokenUsage when usage_known=False")
+        if usage is None and usage_known:
+            raise ValueError("usage is required when usage_known=True")
+
+        if usage_known:
+            assert usage is not None
+            resolved_model = usage.model
+            prompt_tokens: int | None = usage.prompt_tokens
+            completion_tokens: int | None = usage.completion_tokens
+            estimated_cost: float | None = usage.estimated_cost_usd if cost_known else None
+        else:
+            resolved_model = _require_nonblank(model or "", "model")
+            prompt_tokens = None
+            completion_tokens = None
+            estimated_cost = None
+            cost_known = False
+
         now = _utc_now()
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -906,17 +1029,20 @@ class IntelligenceStore:
                     """
                     INSERT INTO api_usage_log (
                         collection_id, operation, model,
-                        prompt_tokens, completion_tokens, estimated_cost_usd, created_at
+                        prompt_tokens, completion_tokens, estimated_cost_usd,
+                        usage_known, cost_known, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         collection_id,
                         operation,
-                        usage.model,
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
-                        usage.estimated_cost_usd,
+                        resolved_model,
+                        prompt_tokens,
+                        completion_tokens,
+                        estimated_cost,
+                        int(usage_known),
+                        int(cost_known),
                         now,
                     ),
                 )
@@ -928,7 +1054,7 @@ class IntelligenceStore:
                 raise
 
     def save_api_usage(self, entries: Iterable[ApiUsageEntry]) -> None:
-        """Atomically persist ApiUsageEntry records in bounded batches."""
+        """Atomically persist ApiUsageEntry records in lazy bounded batches."""
         batches = _batched(entries, _STREAM_BATCH_SIZE)
         first_batch = next(batches, None)
         if not first_batch:
@@ -942,9 +1068,10 @@ class IntelligenceStore:
                         """
                         INSERT INTO api_usage_log (
                             collection_id, operation, model,
-                            prompt_tokens, completion_tokens, estimated_cost_usd, created_at
+                            prompt_tokens, completion_tokens, estimated_cost_usd,
+                            usage_known, cost_known, created_at
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         [
                             (
@@ -954,6 +1081,8 @@ class IntelligenceStore:
                                 entry.prompt_tokens,
                                 entry.completion_tokens,
                                 entry.estimated_cost_usd,
+                                int(entry.usage_known),
+                                int(bool(entry.cost_known)),
                                 entry.created_at or now,
                             )
                             for entry in batch
@@ -969,7 +1098,8 @@ class IntelligenceStore:
         _require_nonblank(collection_id, "collection_id")
         sql = """
             SELECT id, collection_id, operation, model,
-                   prompt_tokens, completion_tokens, estimated_cost_usd, created_at
+                   prompt_tokens, completion_tokens, estimated_cost_usd,
+                   usage_known, cost_known, created_at
             FROM api_usage_log
             WHERE collection_id = ?
             ORDER BY id
@@ -983,20 +1113,24 @@ class IntelligenceStore:
                 prompt_tokens=row[4],
                 completion_tokens=row[5],
                 estimated_cost_usd=row[6],
-                created_at=row[7],
+                usage_known=bool(row[7]),
+                cost_known=bool(row[8]),
+                created_at=row[9],
             )
 
     def get_api_usage_totals(self, collection_id: str) -> CollectionUsageTotals:
-        """Return aggregated token counts and estimated cost for one collection."""
+        """Return aggregated known token/cost totals and unknown-usage counters for one collection."""
         _require_nonblank(collection_id, "collection_id")
         with closing(_connect(self._path)) as conn:
             row = conn.execute(
                 """
                 SELECT
                     COUNT(*),
-                    COALESCE(SUM(prompt_tokens), 0),
-                    COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(estimated_cost_usd), 0.0)
+                    COALESCE(SUM(CASE WHEN usage_known = 1 THEN prompt_tokens ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN usage_known = 1 THEN completion_tokens ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN usage_known = 1 AND cost_known = 1 THEN estimated_cost_usd ELSE 0.0 END), 0.0),
+                    COALESCE(SUM(CASE WHEN usage_known = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0)
                 FROM api_usage_log
                 WHERE collection_id = ?
                 """,
@@ -1011,4 +1145,325 @@ class IntelligenceStore:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             estimated_cost_usd=float(row[3]),
+            unknown_usage_count=int(row[4]),
+            unknown_cost_count=int(row[5]),
         )
+
+    def expire_stale_reservations(
+        self,
+        collection_id: str | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """Mark expired active reservations as 'expired' and return updated row count."""
+        now_dt = now or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if collection_id is not None:
+                    _require_nonblank(collection_id, "collection_id")
+                    cur = conn.execute(
+                        """
+                        UPDATE api_usage_reservations
+                        SET status = 'expired', updated_at = ?
+                        WHERE collection_id = ? AND status = 'active' AND expires_at <= ?
+                        """,
+                        (now_iso, collection_id, now_iso),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE api_usage_reservations
+                        SET status = 'expired', updated_at = ?
+                        WHERE status = 'active' AND expires_at <= ?
+                        """,
+                        (now_iso, now_iso),
+                    )
+                count = int(cur.rowcount)
+                conn.commit()
+                return count
+            except Exception:
+                conn.rollback()
+                raise
+
+    def get_active_reservations(self, collection_id: str) -> tuple[BudgetReservation, ...]:
+        """Return currently active (unexpired/unreconciled) budget reservations for a collection."""
+        _require_nonblank(collection_id, "collection_id")
+        sql = """
+            SELECT reservation_id, collection_id, operation, model,
+                   reserved_tokens, reserved_cost_usd, status, expires_at
+            FROM api_usage_reservations
+            WHERE collection_id = ? AND status = 'active'
+            ORDER BY created_at, reservation_id
+        """
+        return tuple(
+            BudgetReservation(
+                reservation_id=row[0],
+                collection_id=row[1],
+                operation=row[2],
+                model=row[3],
+                reserved_tokens=int(row[4]),
+                reserved_cost_usd=float(row[5]),
+                status=row[6],
+                expires_at=row[7],
+            )
+            for row in self._stream(sql, (collection_id,))
+        )
+
+    def reserve_budget(
+        self,
+        collection_id: str,
+        operation: str,
+        model: str,
+        *,
+        requested_max_output_tokens: int | None = None,
+        output_cost_per_1m_tokens: float | None = None,
+        max_tokens: int | None = None,
+        max_cost_usd: float | None = None,
+        ttl_seconds: float = 180.0,
+        now: datetime | None = None,
+    ) -> BudgetReservation:
+        """Atomically check collection budgets, expire stale locks, and reserve capacity."""
+        _require_nonblank(collection_id, "collection_id")
+        _require_nonblank(operation, "operation")
+        _require_nonblank(model, "model")
+        if requested_max_output_tokens is not None and requested_max_output_tokens < 1:
+            raise ValueError("requested_max_output_tokens must be >= 1")
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be > 0")
+
+        now_dt = now or datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(seconds=ttl_seconds)).isoformat()
+        reservation_id = uuid4().hex
+
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """
+                    UPDATE api_usage_reservations
+                    SET status = 'expired', updated_at = ?
+                    WHERE collection_id = ? AND status = 'active' AND expires_at <= ?
+                    """,
+                    (now_iso, collection_id, now_iso),
+                )
+
+                usage_row = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN usage_known = 1 THEN prompt_tokens + completion_tokens ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN usage_known = 1 AND cost_known = 1 THEN estimated_cost_usd ELSE 0.0 END), 0.0),
+                        COALESCE(SUM(CASE WHEN usage_known = 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0)
+                    FROM api_usage_log
+                    WHERE collection_id = ?
+                    """,
+                    (collection_id,),
+                ).fetchone()
+                persisted_tokens = int(usage_row[0])
+                persisted_cost = float(usage_row[1])
+                unknown_usage_count = int(usage_row[2])
+                unknown_cost_count = int(usage_row[3])
+
+                res_row = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(reserved_tokens), 0),
+                        COALESCE(SUM(reserved_cost_usd), 0.0)
+                    FROM api_usage_reservations
+                    WHERE collection_id = ? AND status = 'active'
+                    """,
+                    (collection_id,),
+                ).fetchone()
+                active_tokens = int(res_row[0])
+                active_cost = float(res_row[1])
+
+                if max_tokens is not None:
+                    if unknown_usage_count > 0:
+                        raise BudgetExceededError(
+                            f"Collection {collection_id!r} has {unknown_usage_count} request(s) with unknown token usage; "
+                            f"cannot safely admit further requests under token budget {max_tokens}."
+                        )
+                    remaining_tokens = max_tokens - (persisted_tokens + active_tokens)
+                    if remaining_tokens <= 0:
+                        raise BudgetExceededError(
+                            f"Collection {collection_id!r} exhausted token budget "
+                            f"(used={persisted_tokens}, reserved={active_tokens}, cap={max_tokens})."
+                        )
+                    if requested_max_output_tokens is not None:
+                        reserved_tokens = requested_max_output_tokens
+                        if reserved_tokens > remaining_tokens:
+                            raise BudgetExceededError(
+                                f"Collection {collection_id!r} insufficient remaining token budget "
+                                f"(requested={reserved_tokens}, remaining={remaining_tokens})."
+                            )
+                    else:
+                        reserved_tokens = min(remaining_tokens, _DEFAULT_UNBOUNDED_TOKEN_RESERVATION)
+                else:
+                    reserved_tokens = (
+                        requested_max_output_tokens
+                        if requested_max_output_tokens is not None
+                        else _DEFAULT_UNBOUNDED_TOKEN_RESERVATION
+                    )
+
+                if max_cost_usd is not None:
+                    if unknown_usage_count > 0 or unknown_cost_count > 0:
+                        raise BudgetExceededError(
+                            f"Collection {collection_id!r} has prior unpriced or unknown-usage request(s); "
+                            f"cannot enforce cost budget ${max_cost_usd:.4f}."
+                        )
+                    if output_cost_per_1m_tokens is None:
+                        raise BudgetExceededError(
+                            f"Cannot enforce cost budget ${max_cost_usd:.4f} for unpriced model {model!r}."
+                        )
+                    remaining_cost = max_cost_usd - (persisted_cost + active_cost)
+                    if remaining_cost <= 0.0:
+                        raise BudgetExceededError(
+                            f"Collection {collection_id!r} exhausted cost budget "
+                            f"(used=${persisted_cost:.4f}, reserved=${active_cost:.4f}, cap=${max_cost_usd:.4f})."
+                        )
+                    reserved_cost_usd = (reserved_tokens * output_cost_per_1m_tokens) / 1_000_000.0
+                    if requested_max_output_tokens is not None:
+                        if reserved_cost_usd > remaining_cost + 1e-12:
+                            raise BudgetExceededError(
+                                f"Collection {collection_id!r} insufficient remaining cost budget "
+                                f"(requested=${reserved_cost_usd:.4f}, remaining=${remaining_cost:.4f})."
+                            )
+                    else:
+                        reserved_cost_usd = min(reserved_cost_usd, remaining_cost)
+                else:
+                    reserved_cost_usd = (
+                        (reserved_tokens * output_cost_per_1m_tokens) / 1_000_000.0
+                        if output_cost_per_1m_tokens is not None
+                        else 0.0
+                    )
+
+                conn.execute(
+                    """
+                    INSERT INTO api_usage_reservations (
+                        reservation_id, collection_id, operation, model,
+                        reserved_tokens, reserved_cost_usd, status,
+                        created_at, expires_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    """,
+                    (
+                        reservation_id,
+                        collection_id,
+                        operation,
+                        model,
+                        reserved_tokens,
+                        reserved_cost_usd,
+                        now_iso,
+                        expires_iso,
+                        now_iso,
+                    ),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        return BudgetReservation(
+            reservation_id=reservation_id,
+            collection_id=collection_id,
+            operation=operation,
+            model=model,
+            reserved_tokens=reserved_tokens,
+            reserved_cost_usd=reserved_cost_usd,
+            status="active",
+            expires_at=expires_iso,
+        )
+
+    def reconcile_reservation(
+        self,
+        reservation_id: str,
+        collection_id: str,
+        operation: str,
+        model: str,
+        *,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        estimated_cost_usd: float | None,
+        usage_known: bool,
+        cost_known: bool,
+    ) -> int | None:
+        """Atomically mark a reservation reconciled and persist actual (or unknown) usage."""
+        _require_nonblank(reservation_id, "reservation_id")
+        _require_nonblank(collection_id, "collection_id")
+        _require_nonblank(operation, "operation")
+        _require_nonblank(model, "model")
+        now_iso = _utc_now()
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE api_usage_reservations
+                    SET status = 'reconciled', updated_at = ?
+                    WHERE reservation_id = ? AND collection_id = ? AND status IN ('active', 'expired')
+                    """,
+                    (now_iso, reservation_id, collection_id),
+                )
+                if cur.rowcount == 0:
+                    existing = conn.execute(
+                        "SELECT status FROM api_usage_reservations WHERE reservation_id = ? AND collection_id = ?",
+                        (reservation_id, collection_id),
+                    ).fetchone()
+                    if existing is not None and existing[0] == "reconciled":
+                        conn.commit()
+                        return None
+                    raise ValueError(f"Unknown or released reservation {reservation_id!r}")
+
+                cursor = conn.execute(
+                    """
+                    INSERT INTO api_usage_log (
+                        collection_id, operation, model,
+                        prompt_tokens, completion_tokens, estimated_cost_usd,
+                        usage_known, cost_known, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        collection_id,
+                        operation,
+                        model,
+                        prompt_tokens if usage_known else None,
+                        completion_tokens if usage_known else None,
+                        estimated_cost_usd if (usage_known and cost_known) else None,
+                        int(usage_known),
+                        int(usage_known and cost_known),
+                        now_iso,
+                    ),
+                )
+                row_id = int(cursor.lastrowid)
+                conn.commit()
+                return row_id
+            except Exception:
+                conn.rollback()
+                raise
+
+    def release_reservation(self, reservation_id: str, collection_id: str) -> bool:
+        """Release an active reservation on failure or cancellation."""
+        _require_nonblank(reservation_id, "reservation_id")
+        _require_nonblank(collection_id, "collection_id")
+        now_iso = _utc_now()
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE api_usage_reservations
+                    SET status = 'released', updated_at = ?
+                    WHERE reservation_id = ? AND collection_id = ? AND status = 'active'
+                    """,
+                    (now_iso, reservation_id, collection_id),
+                )
+                released = int(cur.rowcount) > 0
+                conn.commit()
+                return released
+            except Exception:
+                conn.rollback()
+                raise

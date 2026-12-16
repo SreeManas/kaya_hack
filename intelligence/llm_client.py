@@ -1,4 +1,4 @@
-"""Reusable asynchronous OpenAI client with bounded concurrency, retries, and usage accounting."""
+"""Reusable asynchronous OpenAI client with bounded concurrency, retries, and budget reservations."""
 
 from __future__ import annotations
 
@@ -7,17 +7,18 @@ import json
 import logging
 import random
 import re
+import threading
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Generic, Self, TypeVar
 
 import openai
 from openai import AsyncOpenAI
-from pydantic import BaseModel, Field, SerializeAsAny, ValidationError
+from pydantic import BaseModel, Field, SerializeAsAny, ValidationError, model_validator
 
 from core.models import Contract, Count, NonBlank
 from intelligence.config import IntelligenceConfig
 from intelligence.schemas import TokenUsage
-from intelligence.store import IntelligenceStore
+from intelligence.store import BudgetExceededError, BudgetReservation, IntelligenceStore
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,7 @@ class OpenAIClientError(RuntimeError):
 
 
 class OpenAIConfigurationError(OpenAIClientError):
-    """Invalid or missing client configuration or closed client lifecycle error."""
+    """Invalid or missing client configuration or event-loop/closed lifecycle error."""
 
 
 class OpenAIAuthenticationError(OpenAIClientError):
@@ -60,7 +61,7 @@ class OpenAIStructuredOutputError(OpenAIClientError):
 
 
 class OpenAIBudgetExceededError(OpenAIClientError):
-    """Pre-flight collection token or cost budget has already been reached."""
+    """Collection token or cost budget cannot admit another request."""
 
 
 class OpenAIProviderError(OpenAIClientError):
@@ -75,20 +76,50 @@ class ModelPricing(Contract):
 
 
 class ChatGenerationResult(Contract, Generic[TModel]):
-    """Validated text or structured completion response with token/cost accounting."""
+    """Validated text or structured completion response with accurate token/cost metadata."""
 
     text: str | None = None
     parsed: dict[str, Any] | SerializeAsAny[TModel] | None = None
     model: NonBlank
-    prompt_tokens: Count
-    completion_tokens: Count
-    total_tokens: Count
+    prompt_tokens: Count | None = None
+    completion_tokens: Count | None = None
+    total_tokens: Count | None = None
     estimated_cost_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    usage_known: bool = True
     cost_known: bool = False
 
+    @model_validator(mode="after")
+    def validate_usage_fields(self) -> Self:
+        if self.usage_known:
+            if (
+                self.prompt_tokens is None
+                or self.completion_tokens is None
+                or self.total_tokens is None
+            ):
+                raise ValueError("Known usage requires prompt_tokens, completion_tokens, and total_tokens")
+            if self.cost_known and self.estimated_cost_usd is None:
+                raise ValueError("Known cost requires estimated_cost_usd")
+            if not self.cost_known and self.estimated_cost_usd is not None:
+                raise ValueError("Unknown cost cannot include estimated_cost_usd")
+        else:
+            if (
+                self.prompt_tokens is not None
+                or self.completion_tokens is not None
+                or self.total_tokens is not None
+                or self.estimated_cost_usd is not None
+                or self.cost_known
+            ):
+                raise ValueError("Unknown usage must leave token counts, cost, and cost_known unset")
+        return self
+
     @property
-    def usage(self) -> TokenUsage:
-        """Return a TokenUsage contract for persistence in IntelligenceStore."""
+    def usage(self) -> TokenUsage | None:
+        """Return TokenUsage when usage is known, or None when provider usage was omitted."""
+        if not self.usage_known:
+            return None
+        assert self.prompt_tokens is not None
+        assert self.completion_tokens is not None
+        assert self.total_tokens is not None
         return TokenUsage(
             prompt_tokens=self.prompt_tokens,
             completion_tokens=self.completion_tokens,
@@ -119,7 +150,7 @@ def _extract_retry_after(exc: openai.APIStatusError) -> float | None:
 
 
 class OpenAIClient:
-    """Bounded async OpenAI client managing concurrency, retries, and usage tracking."""
+    """Single-event-loop async OpenAI client with semaphore concurrency, retries, and SQLite budgets."""
 
     def __init__(
         self,
@@ -147,9 +178,22 @@ class OpenAIClient:
         self._secret = api_key
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._jitter_fn = jitter_fn or random.uniform
-        self._semaphore = asyncio.Semaphore(config.core.openai_max_concurrency)
+        self._lifecycle_lock = threading.Lock()
         self._closed = False
         self._owns_client = client is None
+
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        self._owner_loop: asyncio.AbstractEventLoop | None = running_loop
+        self._semaphore: asyncio.Semaphore | None = (
+            asyncio.Semaphore(config.core.openai_max_concurrency)
+            if running_loop is not None
+            else None
+        )
+
         self._client = (
             client
             if client is not None
@@ -175,19 +219,40 @@ class OpenAIClient:
     def closed(self) -> bool:
         return self._closed
 
+    def _ensure_loop_and_semaphore(self) -> asyncio.Semaphore:
+        running_loop = asyncio.get_running_loop()
+        with self._lifecycle_lock:
+            if self._closed:
+                raise OpenAIConfigurationError("OpenAIClient has already been closed.")
+            if self._owner_loop is None:
+                self._owner_loop = running_loop
+                self._semaphore = asyncio.Semaphore(self._config.core.openai_max_concurrency)
+            elif self._owner_loop is not running_loop:
+                raise OpenAIConfigurationError(
+                    "OpenAIClient is bound to a different event loop and cannot be reused across event loops."
+                )
+            assert self._semaphore is not None
+            return self._semaphore
+
     async def __aenter__(self) -> Self:
-        if self._closed:
-            raise OpenAIConfigurationError("OpenAIClient has already been closed.")
+        self._ensure_loop_and_semaphore()
         return self
 
     async def __aexit__(self, *args: object) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the underlying AsyncOpenAI HTTP transport if owned by this client."""
-        if self._closed:
-            return
-        self._closed = True
+        """Close the owned AsyncOpenAI transport idempotently on the owning event loop."""
+        running_loop = asyncio.get_running_loop()
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            if self._owner_loop is not None and self._owner_loop is not running_loop:
+                raise OpenAIConfigurationError(
+                    "OpenAIClient must be closed on the event loop that owns it."
+                )
+            self._closed = True
+
         if self._owns_client and hasattr(self._client, "close"):
             await self._client.close()
 
@@ -199,20 +264,82 @@ class OpenAIClient:
             )
         return chosen.strip()
 
-    def _check_budget(self, collection_id: str | None) -> None:
+    def _lookup_pricing(self, *models: str) -> ModelPricing | None:
+        for model_name in models:
+            if model_name in self._pricing:
+                return self._pricing[model_name]
+        return None
+
+    def _reserve_budget(
+        self,
+        collection_id: str | None,
+        operation: str,
+        requested_model: str,
+        max_output_tokens: int | None,
+    ) -> BudgetReservation | None:
         if self._store is None or collection_id is None:
-            return
-        totals = self._store.get_api_usage_totals(collection_id)
-        if totals.total_tokens >= self._config.max_tokens_per_collection:
-            raise OpenAIBudgetExceededError(
-                f"Collection {collection_id!r} reached token budget "
-                f"({totals.total_tokens}/{self._config.max_tokens_per_collection})."
+            return None
+        rate = self._lookup_pricing(requested_model)
+        output_rate = rate.output_cost_per_1m_tokens if rate is not None else None
+        ttl_seconds = max(
+            60.0,
+            (1 + self._config.llm_max_retries)
+            * (self._config.core.openai_timeout_seconds + self._config.llm_max_backoff_seconds)
+            + 30.0,
+        )
+        try:
+            return self._store.reserve_budget(
+                collection_id,
+                operation,
+                requested_model,
+                requested_max_output_tokens=max_output_tokens,
+                output_cost_per_1m_tokens=output_rate,
+                max_tokens=self._config.max_tokens_per_collection,
+                max_cost_usd=self._config.max_cost_usd_per_collection,
+                ttl_seconds=ttl_seconds,
             )
-        max_cost = self._config.max_cost_usd_per_collection
-        if max_cost is not None and totals.estimated_cost_usd >= max_cost:
-            raise OpenAIBudgetExceededError(
-                f"Collection {collection_id!r} reached cost budget "
-                f"(${totals.estimated_cost_usd:.4f}/${max_cost:.4f})."
+        except BudgetExceededError as exc:
+            raise OpenAIBudgetExceededError(str(exc)) from exc
+
+    def _reconcile_reservation_safely(
+        self,
+        reservation: BudgetReservation | None,
+        result: ChatGenerationResult[Any],
+    ) -> None:
+        if self._store is None or reservation is None:
+            return
+        try:
+            self._store.reconcile_reservation(
+                reservation.reservation_id,
+                reservation.collection_id,
+                reservation.operation,
+                result.model,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                estimated_cost_usd=result.estimated_cost_usd,
+                usage_known=result.usage_known,
+                cost_known=result.cost_known,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to reconcile API usage for collection=%r operation=%r: %s",
+                reservation.collection_id,
+                reservation.operation,
+                _redact(f"{type(exc).__name__}: {exc}", self._secret),
+            )
+            self._release_reservation_safely(reservation)
+
+    def _release_reservation_safely(self, reservation: BudgetReservation | None) -> None:
+        if self._store is None or reservation is None:
+            return
+        try:
+            self._store.release_reservation(reservation.reservation_id, reservation.collection_id)
+        except Exception as exc:
+            logger.warning(
+                "Failed to release API budget reservation for collection=%r operation=%r: %s",
+                reservation.collection_id,
+                reservation.operation,
+                _redact(f"{type(exc).__name__}: {exc}", self._secret),
             )
 
     def _compute_cost(
@@ -222,7 +349,7 @@ class OpenAIClient:
         prompt_tokens: int,
         completion_tokens: int,
     ) -> tuple[float | None, bool]:
-        rate = self._pricing.get(model_used) or self._pricing.get(requested_model)
+        rate = self._lookup_pricing(model_used, requested_model)
         if rate is None:
             return None, False
         cost = (
@@ -244,24 +371,6 @@ class OpenAIClient:
                 delay = max(delay, min(cap, retry_after))
         return min(cap, delay)
 
-    def _record_usage_safely(
-        self,
-        collection_id: str | None,
-        operation: str,
-        result: ChatGenerationResult[Any],
-    ) -> None:
-        if self._store is None or collection_id is None:
-            return
-        try:
-            self._store.record_api_usage(collection_id, operation, result.usage)
-        except Exception as exc:
-            logger.warning(
-                "Failed to persist API usage for collection=%r operation=%r: %s",
-                collection_id,
-                operation,
-                _redact(f"{type(exc).__name__}: {exc}", self._secret),
-            )
-
     async def generate(
         self,
         *,
@@ -276,9 +385,8 @@ class OpenAIClient:
         operation: str = "chat_completion",
         metadata: Mapping[str, str] | None = None,
     ) -> ChatGenerationResult[Any]:
-        """Execute a bounded, retried async chat completion with optional structured JSON output."""
-        if self._closed:
-            raise OpenAIConfigurationError("OpenAIClient has been closed.")
+        """Execute a bounded, retried async chat completion with reservation-backed budgets."""
+        semaphore = self._ensure_loop_and_semaphore()
         if not isinstance(system_prompt, str) or not system_prompt.strip():
             raise OpenAIConfigurationError("system_prompt must be a nonblank string.")
         if not isinstance(user_prompt, str) or not user_prompt.strip():
@@ -297,7 +405,12 @@ class OpenAIClient:
             raise OpenAIConfigurationError("response_schema must be a Pydantic BaseModel subclass.")
 
         resolved_model = self._resolve_model(model)
-        self._check_budget(collection_id)
+        reservation = self._reserve_budget(
+            collection_id,
+            operation,
+            resolved_model,
+            max_output_tokens,
+        )
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -318,96 +431,122 @@ class OpenAIClient:
         max_attempts = 1 + self._config.llm_max_retries
         completion: Any = None
 
-        for attempt in range(max_attempts):
-            try:
-                async with self._semaphore:
-                    if response_schema is not None:
-                        completion = await self._client.chat.completions.parse(
-                            response_format=response_schema,
-                            **kwargs,
-                        )
-                    elif json_object:
-                        completion = await self._client.chat.completions.create(
-                            response_format={"type": "json_object"},
-                            **kwargs,
-                        )
-                    else:
-                        completion = await self._client.chat.completions.create(**kwargs)
-                break
-            except asyncio.CancelledError:
-                raise
-            except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                raise OpenAIAuthenticationError(f"OpenAI authentication failed: {msg}") from exc
-            except (
-                openai.LengthFinishReasonError,
-                openai.ContentFilterFinishReasonError,
-                openai.APIResponseValidationError,
-            ) as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                raise OpenAIStructuredOutputError(f"Invalid structured output from OpenAI: {msg}") from exc
-            except (
-                openai.BadRequestError,
-                openai.NotFoundError,
-                openai.UnprocessableEntityError,
-                openai.ConflictError,
-            ) as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                raise OpenAIProviderError(f"Non-retryable OpenAI request error: {msg}") from exc
-            except openai.RateLimitError as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                if attempt + 1 >= max_attempts:
-                    raise OpenAIRateLimitError(
-                        f"OpenAI rate limit exhausted after {max_attempts} attempt(s): {msg}",
-                        attempts=max_attempts,
-                    ) from exc
-                delay = self._compute_delay(attempt, exc)
-                logger.warning("OpenAI rate limited (attempt %d/%d); retrying in %.2fs", attempt + 1, max_attempts, delay)
-                await self._sleep_fn(delay)
-            except (
-                openai.APITimeoutError,
-                openai.APIConnectionError,
-                openai.InternalServerError,
-                TimeoutError,
-            ) as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                if attempt + 1 >= max_attempts:
-                    raise OpenAIRetryExhaustedError(
-                        f"OpenAI transient failure exhausted after {max_attempts} attempt(s): {msg}",
-                        attempts=max_attempts,
-                    ) from exc
-                delay = self._compute_delay(attempt, exc)
-                logger.warning("OpenAI transient error (%s, attempt %d/%d); retrying in %.2fs", type(exc).__name__, attempt + 1, max_attempts, delay)
-                await self._sleep_fn(delay)
-            except openai.APIStatusError as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                status_code = getattr(exc, "status_code", 0) or 0
-                if status_code not in _RETRYABLE_STATUS_CODES and status_code < 500:
-                    raise OpenAIProviderError(f"OpenAI API error (status {status_code}): {msg}") from exc
-                if attempt + 1 >= max_attempts:
-                    if status_code == 429:
+        try:
+            for attempt in range(max_attempts):
+                try:
+                    async with semaphore:
+                        if self._closed:
+                            raise OpenAIConfigurationError("OpenAIClient has been closed.")
+                        if response_schema is not None:
+                            completion = await self._client.chat.completions.parse(
+                                response_format=response_schema,
+                                **kwargs,
+                            )
+                        elif json_object:
+                            completion = await self._client.chat.completions.create(
+                                response_format={"type": "json_object"},
+                                **kwargs,
+                            )
+                        else:
+                            completion = await self._client.chat.completions.create(**kwargs)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except OpenAIClientError:
+                    raise
+                except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    raise OpenAIAuthenticationError(f"OpenAI authentication failed: {msg}") from exc
+                except (
+                    openai.LengthFinishReasonError,
+                    openai.ContentFilterFinishReasonError,
+                    openai.APIResponseValidationError,
+                ) as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    raise OpenAIStructuredOutputError(f"Invalid structured output from OpenAI: {msg}") from exc
+                except (
+                    openai.BadRequestError,
+                    openai.NotFoundError,
+                    openai.UnprocessableEntityError,
+                    openai.ConflictError,
+                ) as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    raise OpenAIProviderError(f"Non-retryable OpenAI request error: {msg}") from exc
+                except openai.RateLimitError as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    if attempt + 1 >= max_attempts:
                         raise OpenAIRateLimitError(
                             f"OpenAI rate limit exhausted after {max_attempts} attempt(s): {msg}",
                             attempts=max_attempts,
                         ) from exc
-                    raise OpenAIRetryExhaustedError(
-                        f"OpenAI status {status_code} exhausted after {max_attempts} attempt(s): {msg}",
-                        attempts=max_attempts,
-                    ) from exc
-                delay = self._compute_delay(attempt, exc)
-                logger.warning("OpenAI status %s (attempt %d/%d); retrying in %.2fs", status_code, attempt + 1, max_attempts, delay)
-                await self._sleep_fn(delay)
-            except openai.OpenAIError as exc:
-                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                raise OpenAIProviderError(f"OpenAI SDK error: {msg}") from exc
+                    delay = self._compute_delay(attempt, exc)
+                    logger.warning(
+                        "OpenAI rate limited (attempt %d/%d); retrying in %.2fs",
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    await self._sleep_fn(delay)
+                except (
+                    openai.APITimeoutError,
+                    openai.APIConnectionError,
+                    openai.InternalServerError,
+                    TimeoutError,
+                ) as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    if attempt + 1 >= max_attempts:
+                        raise OpenAIRetryExhaustedError(
+                            f"OpenAI transient failure exhausted after {max_attempts} attempt(s): {msg}",
+                            attempts=max_attempts,
+                        ) from exc
+                    delay = self._compute_delay(attempt, exc)
+                    logger.warning(
+                        "OpenAI transient error (%s, attempt %d/%d); retrying in %.2fs",
+                        type(exc).__name__,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    await self._sleep_fn(delay)
+                except openai.APIStatusError as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    status_code = getattr(exc, "status_code", 0) or 0
+                    if status_code not in _RETRYABLE_STATUS_CODES and status_code < 500:
+                        raise OpenAIProviderError(f"OpenAI API error (status {status_code}): {msg}") from exc
+                    if attempt + 1 >= max_attempts:
+                        if status_code == 429:
+                            raise OpenAIRateLimitError(
+                                f"OpenAI rate limit exhausted after {max_attempts} attempt(s): {msg}",
+                                attempts=max_attempts,
+                            ) from exc
+                        raise OpenAIRetryExhaustedError(
+                            f"OpenAI status {status_code} exhausted after {max_attempts} attempt(s): {msg}",
+                            attempts=max_attempts,
+                        ) from exc
+                    delay = self._compute_delay(attempt, exc)
+                    logger.warning(
+                        "OpenAI status %s (attempt %d/%d); retrying in %.2fs",
+                        status_code,
+                        attempt + 1,
+                        max_attempts,
+                        delay,
+                    )
+                    await self._sleep_fn(delay)
+                except openai.OpenAIError as exc:
+                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                    raise OpenAIProviderError(f"OpenAI SDK error: {msg}") from exc
 
-        result = self._parse_completion(
-            completion,
-            requested_model=resolved_model,
-            response_schema=response_schema,
-            json_object=json_object,
-        )
-        self._record_usage_safely(collection_id, operation, result)
+            result = self._parse_completion(
+                completion,
+                requested_model=resolved_model,
+                response_schema=response_schema,
+                json_object=json_object,
+            )
+        except BaseException:
+            self._release_reservation_safely(reservation)
+            raise
+
+        self._reconcile_reservation_safely(reservation, result)
         return result
 
     def _parse_completion(
@@ -491,17 +630,27 @@ class OpenAIClient:
         )
 
         usage_obj = getattr(completion, "usage", None)
-        if usage_obj is None:
-            logger.warning("OpenAI completion omitted usage metadata; recording 0 tokens.")
-            prompt_tokens = 0
-            completion_tokens = 0
-            total_tokens = 0
-        else:
-            prompt_tokens = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
-            completion_tokens = int(getattr(usage_obj, "completion_tokens", 0) or 0)
-            raw_total = getattr(usage_obj, "total_tokens", None)
-            total_tokens = int(raw_total) if raw_total is not None else prompt_tokens + completion_tokens
+        raw_prompt = getattr(usage_obj, "prompt_tokens", None) if usage_obj is not None else None
+        raw_completion = getattr(usage_obj, "completion_tokens", None) if usage_obj is not None else None
 
+        if usage_obj is None or raw_prompt is None or raw_completion is None:
+            logger.warning("OpenAI completion omitted usage metadata; marking usage_known=False.")
+            return ChatGenerationResult(
+                text=raw_content,
+                parsed=parsed_payload,
+                model=model_used,
+                prompt_tokens=None,
+                completion_tokens=None,
+                total_tokens=None,
+                estimated_cost_usd=None,
+                usage_known=False,
+                cost_known=False,
+            )
+
+        prompt_tokens = int(raw_prompt)
+        completion_tokens = int(raw_completion)
+        raw_total = getattr(usage_obj, "total_tokens", None)
+        total_tokens = int(raw_total) if raw_total is not None else prompt_tokens + completion_tokens
         estimated_cost, cost_known = self._compute_cost(
             model_used,
             requested_model,
@@ -517,5 +666,6 @@ class OpenAIClient:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             estimated_cost_usd=estimated_cost,
+            usage_known=True,
             cost_known=cost_known,
         )
