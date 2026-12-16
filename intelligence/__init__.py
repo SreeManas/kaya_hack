@@ -1,6 +1,19 @@
 """Developer B intelligence, retrieval, analysis, and evidence-grounded Q&A contracts."""
 
 from intelligence.config import IntelligenceConfig
+from intelligence.llm_client import (
+    ChatGenerationResult,
+    ModelPricing,
+    OpenAIAuthenticationError,
+    OpenAIBudgetExceededError,
+    OpenAIClient,
+    OpenAIClientError,
+    OpenAIConfigurationError,
+    OpenAIProviderError,
+    OpenAIRateLimitError,
+    OpenAIRetryExhaustedError,
+    OpenAIStructuredOutputError,
+)
 from intelligence.schemas import (
     CitationRef,
     CollectionSummary,
@@ -28,6 +41,7 @@ from intelligence.store import (
 
 __all__ = [
     "ApiUsageEntry",
+    "ChatGenerationResult",
     "CitationRef",
     "CollectionSummary",
     "CollectionSummaryReport",
@@ -40,6 +54,16 @@ __all__ = [
     "IndexableUnit",
     "IntelligenceConfig",
     "IntelligenceStore",
+    "ModelPricing",
+    "OpenAIAuthenticationError",
+    "OpenAIBudgetExceededError",
+    "OpenAIClient",
+    "OpenAIClientError",
+    "OpenAIConfigurationError",
+    "OpenAIProviderError",
+    "OpenAIRateLimitError",
+    "OpenAIRetryExhaustedError",
+    "OpenAIStructuredOutputError",
     "QAResponse",
     "RetrievalFilter",
     "RetrievalResult",
