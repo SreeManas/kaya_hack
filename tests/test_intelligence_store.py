@@ -33,6 +33,7 @@ from intelligence.schemas import (
 from intelligence.store import (
     ApiUsageEntry,
     IntelligenceStore,
+    compute_page_hash,
     list_collections,
 )
 from repository.database import _connect
@@ -355,18 +356,22 @@ def test_llm_facts_round_trip_isolation_and_duplicate_handling(store_env):
 def test_iter_merged_facts_overlay_filtering_and_preservation(store_env):
     core_cfg, _, repo, store = store_env
     repo.upsert_documents([_doc("col_1", "d1", 2), _doc("col_1", "d2", 1)])
+    d1_p1_text = "Revenue INR 100 crore\nMargin 18.5%"
+    d1_p2_text = "Plant X capacity at least 25 MW in FY2025."
+    d2_p1_text = "Leverage Limit: must not exceed 5%\nLiability USD 99"
     repo.replace_page_bundle(
         PageBundle(
-            page=_page("col_1", "d1", 1),
+            page=_page("col_1", "d1", 1, d1_p1_text),
             facts=(
                 _fact("col_1", "d1", 1, "det_1", raw_value="INR 100 crore", normalized_value="1000000000"),
                 _fact("col_1", "d1", 1, "det_2", raw_value="18.5%", normalized_value="18.5", unit="%", metric="Margin"),
             ),
         )
     )
+    repo.replace_page_bundle(PageBundle(page=_page("col_1", "d1", 2, d1_p2_text)))
     repo.replace_page_bundle(
         PageBundle(
-            page=_page("col_1", "d2", 1),
+            page=_page("col_1", "d2", 1, d2_p1_text),
             facts=(
                 _fact("col_1", "d2", 1, "det_3", raw_value="must not exceed 5%", normalized_value="5", unit="%", condition="must not exceed"),
             ),
@@ -386,7 +391,7 @@ def test_iter_merged_facts_overlay_filtering_and_preservation(store_env):
         period="FY2025",
         condition="at least",
         extraction_method="llm",
-        evidence_text="Plant X capacity at least 25 MW in FY2025.",
+        evidence_text=d1_p2_text,
     )
     llm_d2_rej = _fact(
         "col_1",
@@ -400,19 +405,19 @@ def test_iter_merged_facts_overlay_filtering_and_preservation(store_env):
     )
     # Also save a duplicate fact_id matching det_1 to prove iter_merged_facts skips duplicate IDs.
     dup_det = _fact("col_1", "d1", 1, "det_1", raw_value="INR 100 crore", normalized_value="1000000000")
-    store.save_llm_facts("col_1", [llm_d1, llm_d2_rej, dup_det])
+    reader = SqliteCollectionReader("col_1", config=core_cfg)
+    store.save_llm_facts("col_1", [llm_d1, llm_d2_rej, dup_det], reader=reader)
 
     # Verify det_1, reject det_3 and llm_2; leave det_2 and llm_1 without overlay (must stay unverified).
     store.save_verifications(
         "col_1",
         [
-            _outcome("col_1", "d1", 1, "det_1", status="verified"),
-            _outcome("col_1", "d2", 1, "det_3", status="rejected"),
-            _outcome("col_1", "d2", 1, "llm_2", status="rejected", method="llm_check"),
+            _outcome("col_1", "d1", 1, "det_1", status="verified", page_hash=compute_page_hash(d1_p1_text)),
+            _outcome("col_1", "d2", 1, "det_3", status="rejected", page_hash=compute_page_hash(d2_p1_text)),
+            _outcome("col_1", "d2", 1, "llm_2", status="rejected", method="llm_check", page_hash=compute_page_hash(d2_p1_text)),
         ],
     )
 
-    reader = SqliteCollectionReader("col_1", config=core_cfg)
     merged_all = list(store.iter_merged_facts(reader))
     assert [f.fact_id for f in merged_all] == ["det_1", "det_2", "det_3", "llm_1", "llm_2"]
 
@@ -446,14 +451,15 @@ def test_iter_merged_facts_overlay_filtering_and_preservation(store_env):
 def test_iter_merged_facts_streams_across_multiple_batches(store_env):
     core_cfg, _, repo, store = store_env
     repo.upsert_documents([_doc("col_stream", "d1", 1)])
+    page_text = "Revenue INR 100 crore"
     many_facts = tuple(
         _fact("col_stream", "d1", 1, f"f_{i:04d}", raw_value=str(i), normalized_value=str(i), unit=None)
         for i in range(300)
     )
-    repo.replace_page_bundle(PageBundle(page=_page("col_stream", "d1", 1), facts=many_facts))
+    repo.replace_page_bundle(PageBundle(page=_page("col_stream", "d1", 1, page_text), facts=many_facts))
     store.save_verifications(
         "col_stream",
-        [_outcome("col_stream", "d1", 1, "f_0299", status="verified")],
+        [_outcome("col_stream", "d1", 1, "f_0299", status="verified", page_hash=compute_page_hash(page_text))],
     )
 
     reader = SqliteCollectionReader("col_stream", config=core_cfg)
@@ -461,6 +467,129 @@ def test_iter_merged_facts_streams_across_multiple_batches(store_env):
     assert len(merged) == 300
     assert merged[0].verification_status == "unverified"
     assert merged[-1].verification_status == "verified"
+
+
+def test_stale_verification_invalidated_when_source_page_changes(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_stale_ver", "d1", 1)])
+    orig_text = "Revenue: INR 100 crore"
+    orig_fact = _fact("col_stale_ver", "d1", 1, "f1", evidence_text=orig_text)
+    repo.replace_page_bundle(PageBundle(page=_page("col_stale_ver", "d1", 1, orig_text), facts=(orig_fact,)))
+
+    store.save_verifications(
+        "col_stale_ver",
+        [
+            _outcome(
+                "col_stale_ver",
+                "d1",
+                1,
+                "f1",
+                status="verified",
+                page_hash=compute_page_hash(orig_text),
+            )
+        ],
+    )
+    reader = SqliteCollectionReader("col_stale_ver", config=core_cfg)
+    assert list(store.iter_merged_facts(reader))[0].verification_status == "verified"
+    assert not store.find_stale_facts(reader).has_stale_artifacts
+
+    # Source page is updated on retry with changed text while deterministic fact remains unverified.
+    updated_text = "Revenue: INR 100 crore (restated)"
+    updated_fact = _fact("col_stale_ver", "d1", 1, "f1", evidence_text=updated_text)
+    repo.replace_page_bundle(PageBundle(page=_page("col_stale_ver", "d1", 1, updated_text), facts=(updated_fact,)))
+
+    merged = list(store.iter_merged_facts(reader))
+    assert len(merged) == 1
+    assert merged[0].verification_status == "unverified"
+    assert merged[0] == updated_fact  # Original deterministic record preserved unaltered.
+
+    stale_report = store.find_stale_facts(reader)
+    assert stale_report.has_stale_artifacts
+    assert stale_report.stale_verification_fact_ids == ("f1",)
+
+
+def test_stale_and_missing_hash_llm_facts_excluded_and_observable(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_stale_llm", "d1", 2)])
+    p1_text = "Acme Corp revenue INR 100 crore."
+    p2_text = "Beta Corp margin 15%."
+    repo.replace_page_bundle(PageBundle(page=_page("col_stale_llm", "d1", 1, p1_text)))
+    repo.replace_page_bundle(PageBundle(page=_page("col_stale_llm", "d1", 2, p2_text)))
+
+    reader = SqliteCollectionReader("col_stale_llm", config=core_cfg)
+    llm_fresh = _fact("col_stale_llm", "d1", 1, "llm_fresh", entity="Acme Corp", extraction_method="llm")
+    llm_no_hash = _fact("col_stale_llm", "d1", 2, "llm_no_hash", entity="Beta Corp", extraction_method="llm")
+
+    # Reject empty/blank hashes in explicit page_hashes and mismatched reader.
+    with pytest.raises(ValueError, match="nonblank"):
+        store.save_llm_facts("col_stale_llm", [llm_fresh], page_hashes={("d1", 1): "   "})
+    with pytest.raises(ValueError, match="Reader belongs to"):
+        store.save_llm_facts("other_col", [llm_fresh], reader=reader)
+
+    store.save_llm_facts("col_stale_llm", [llm_fresh], reader=reader)
+    store.save_llm_facts("col_stale_llm", [llm_no_hash])  # Missing hash -> stored as NULL, not "".
+    store.save_verifications(
+        "col_stale_llm",
+        [
+            _outcome("col_stale_llm", "d1", 1, "llm_fresh", status="verified", page_hash=compute_page_hash(p1_text)),
+            _outcome("col_stale_llm", "d1", 2, "llm_no_hash", status="verified", page_hash=compute_page_hash(p2_text)),
+        ],
+    )
+
+    with closing(_connect(store.database_path)) as conn:
+        row = conn.execute(
+            "SELECT page_hash FROM llm_facts WHERE collection_id = ? AND fact_id = ?",
+            ("col_stale_llm", "llm_no_hash"),
+        ).fetchone()
+        assert row == (None,)
+
+    # Only llm_fresh is emitted; llm_no_hash is excluded and reported as missing_hash/stale.
+    merged_before = list(store.iter_merged_facts(reader))
+    assert [f.fact_id for f in merged_before] == ["llm_fresh"]
+    assert merged_before[0].verification_status == "verified"
+
+    stale_before = store.find_stale_facts(reader)
+    assert stale_before.stale_llm_fact_ids == ("llm_no_hash",)
+    assert stale_before.missing_hash_llm_fact_ids == ("llm_no_hash",)
+
+    # Now mutate page 1 -> llm_fresh and its verification become stale and excluded.
+    repo.replace_page_bundle(PageBundle(page=_page("col_stale_llm", "d1", 1, "Acme Corp revenue INR 200 crore.")))
+    assert list(store.iter_merged_facts(reader)) == []
+
+    stale_after = store.find_stale_facts(reader)
+    assert stale_after.stale_verification_fact_ids == ("llm_fresh",)
+    assert stale_after.stale_llm_fact_ids == ("llm_fresh", "llm_no_hash")
+    assert stale_after.missing_hash_llm_fact_ids == ("llm_no_hash",)
+
+
+def test_multi_batch_save_llm_facts_and_cross_batch_rollback(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_batch_llm", "d1", 1)])
+    page_text = "Batch page text"
+    repo.replace_page_bundle(PageBundle(page=_page("col_batch_llm", "d1", 1, page_text)))
+    reader = SqliteCollectionReader("col_batch_llm", config=core_cfg)
+
+    stream_facts = (
+        _fact("col_batch_llm", "d1", 1, f"llm_{i:04d}", raw_value=str(i), normalized_value=str(i), extraction_method="llm")
+        for i in range(300)
+    )
+    store.save_llm_facts("col_batch_llm", stream_facts, reader=reader)
+    assert len(list(store.iter_merged_facts(reader))) == 300
+
+    # Cross-batch conflict in another collection: item 0 is in batch 1, item 260 conflicts in batch 2.
+    repo.upsert_documents([_doc("col_batch_fail", "d1", 1)])
+    repo.replace_page_bundle(PageBundle(page=_page("col_batch_fail", "d1", 1, page_text)))
+    fail_reader = SqliteCollectionReader("col_batch_fail", config=core_cfg)
+
+    def failing_stream():
+        for i in range(260):
+            yield _fact("col_batch_fail", "d1", 1, f"llm_{i:04d}", raw_value=str(i), extraction_method="llm")
+        yield _fact("col_batch_fail", "d1", 1, "llm_0000", raw_value="CONFLICT", extraction_method="llm")
+
+    with pytest.raises(ValueError, match="Conflicting existing fact"):
+        store.save_llm_facts("col_batch_fail", failing_stream(), reader=fail_reader)
+
+    assert list(store.iter_llm_facts("col_batch_fail")) == []
 
 
 def test_summary_and_contradiction_round_trip_and_upsert(store_env):
@@ -631,8 +760,9 @@ def test_original_ledis_database_remains_untouched(store_env):
     assert collections[0].pages_failed == 0
 
     reader = SqliteCollectionReader("col_orig", config=core_cfg)
-    store.save_verifications("col_orig", [_outcome("col_orig", "d1", 1, "f1", status="verified")])
-    store.save_llm_facts("col_orig", [_fact("col_orig", "d1", 1, "llm_1", extraction_method="llm")])
+    page_hash = compute_page_hash("Revenue INR 100 crore")
+    store.save_verifications("col_orig", [_outcome("col_orig", "d1", 1, "f1", status="verified", page_hash=page_hash)])
+    store.save_llm_facts("col_orig", [_fact("col_orig", "d1", 1, "llm_1", extraction_method="llm")], reader=reader)
     store.save_summary(_summary_report("col_orig"))
     store.save_contradictions(_contradiction_report("col_orig"))
     store.record_api_usage(

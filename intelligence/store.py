@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import sqlite3
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
 from datetime import datetime, timezone
@@ -25,6 +28,8 @@ from intelligence.schemas import (
 from repository.contracts import CollectionReader
 from repository.database import _WRITER_LOCK, _connect
 
+logger = logging.getLogger(__name__)
+
 _INTELLIGENCE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS fact_verifications (
     collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
@@ -45,7 +50,7 @@ CREATE TABLE IF NOT EXISTS llm_facts (
     document_id TEXT NOT NULL CHECK (length(trim(document_id)) > 0),
     page_number INTEGER NOT NULL CHECK (page_number >= 1),
     payload_json TEXT NOT NULL CHECK (json_valid(payload_json)),
-    page_hash TEXT NOT NULL DEFAULT '',
+    page_hash TEXT CHECK (page_hash IS NULL OR length(trim(page_hash)) > 0),
     PRIMARY KEY (collection_id, fact_id)
 ) STRICT;
 
@@ -83,6 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_api_usage_collection
 """
 
 _STREAM_BATCH_SIZE = 256
+_PAGE_HASH_CACHE_SIZE = 256
 
 
 class ApiUsageEntry(Contract):
@@ -109,10 +115,35 @@ class CollectionUsageTotals(Contract):
     estimated_cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
 
 
+class StaleArtifactReport(Contract):
+    """Observable summary of stale or missing-hash verifications and LLM facts."""
+
+    collection_id: NonBlank
+    stale_verification_fact_ids: tuple[NonBlank, ...] = ()
+    stale_llm_fact_ids: tuple[NonBlank, ...] = ()
+    missing_hash_llm_fact_ids: tuple[NonBlank, ...] = ()
+
+    @property
+    def has_stale_artifacts(self) -> bool:
+        """Return True if any verification or LLM fact is stale or missing a page hash."""
+        return bool(self.stale_verification_fact_ids or self.stale_llm_fact_ids)
+
+
+def compute_page_hash(page_text: str) -> str:
+    """Compute the deterministic SHA-256 hex digest for exact source page text."""
+    if not isinstance(page_text, str):
+        raise TypeError("page_text must be a string")
+    return hashlib.sha256(page_text.encode("utf-8")).hexdigest()
+
+
 def _require_nonblank(value: str, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be nonblank")
     return value
+
+
+def _is_valid_hash(value: str | None) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _utc_now() -> str:
@@ -123,6 +154,38 @@ def _batched(iterable: Iterable, size: int) -> Iterator[list]:
     iterator = iter(iterable)
     while batch := list(islice(iterator, size)):
         yield batch
+
+
+class _PageHashCache:
+    """Bounded LRU lookup of current source page hashes from a CollectionReader."""
+
+    def __init__(self, reader: CollectionReader, *, max_entries: int = _PAGE_HASH_CACHE_SIZE) -> None:
+        self._reader = reader
+        self._max_entries = max(1, max_entries)
+        self._cache: OrderedDict[tuple[str, int], str | None] = OrderedDict()
+
+    def get_hash(self, document_id: str, page_number: int) -> str | None:
+        key = (document_id, page_number)
+        if key in self._cache:
+            self._cache.move_to_end(key)
+            return self._cache[key]
+
+        try:
+            page = self._reader.get_page(document_id, page_number)
+        except KeyError:
+            page_hash: str | None = None
+        else:
+            if page.collection_id != self._reader.collection_id:
+                raise ValueError(
+                    f"Page {(document_id, page_number)} belongs to {page.collection_id!r}, "
+                    f"expected {self._reader.collection_id!r}"
+                )
+            page_hash = compute_page_hash(page.text) if page.status == "processed" else None
+
+        self._cache[key] = page_hash
+        if len(self._cache) > self._max_entries:
+            self._cache.popitem(last=False)
+        return page_hash
 
 
 def list_collections(config: Config | IntelligenceConfig | None = None) -> tuple[CollectionSummary, ...]:
@@ -207,78 +270,90 @@ class IntelligenceStore:
                     break
                 yield from batch
 
-    def _fetch_verification_statuses(
+    def _fetch_verifications_for_batch(
         self,
         collection_id: str,
         fact_ids: list[str],
-    ) -> dict[str, str]:
+    ) -> dict[str, tuple[str, str]]:
         if not fact_ids:
             return {}
         placeholders = ",".join("?" for _ in fact_ids)
         sql = (
-            f"SELECT fact_id, status FROM fact_verifications "
+            f"SELECT fact_id, status, page_hash FROM fact_verifications "
             f"WHERE collection_id = ? AND fact_id IN ({placeholders})"
         )
         with closing(_connect(self._path)) as conn:
             rows = conn.execute(sql, (collection_id, *fact_ids)).fetchall()
-        return {row[0]: row[1] for row in rows}
+        return {row[0]: (row[1], row[2]) for row in rows}
 
     def save_verifications(
         self,
         collection_id: str,
         outcomes: Iterable[VerificationOutcome],
     ) -> None:
-        """Persist or update verification outcomes for one collection atomically."""
+        """Persist or update verification outcomes for one collection in bounded atomic batches."""
         _require_nonblank(collection_id, "collection_id")
-        seen: dict[str, VerificationOutcome] = {}
-        for outcome in outcomes:
-            if outcome.collection_id != collection_id:
-                raise ValueError(
-                    f"Verification {outcome.fact_id} belongs to {outcome.collection_id!r}, "
-                    f"expected {collection_id!r}"
-                )
-            prev = seen.get(outcome.fact_id)
-            if prev is not None and prev != outcome:
-                raise ValueError(f"Conflicting duplicate verification for fact_id {outcome.fact_id!r}")
-            seen[outcome.fact_id] = outcome
-        if not seen:
+        batches = _batched(outcomes, _STREAM_BATCH_SIZE)
+        first_batch = next(batches, None)
+        if not first_batch:
             return
 
         now = _utc_now()
+        seen_digests: dict[str, str] = {}
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.executemany(
-                    """
-                    INSERT INTO fact_verifications (
-                        collection_id, fact_id, document_id, page_number,
-                        status, method, rationale, page_hash, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(collection_id, fact_id) DO UPDATE SET
-                        document_id = excluded.document_id,
-                        page_number = excluded.page_number,
-                        status = excluded.status,
-                        method = excluded.method,
-                        rationale = excluded.rationale,
-                        page_hash = excluded.page_hash,
-                        updated_at = excluded.updated_at
-                    """,
-                    [
-                        (
-                            item.collection_id,
-                            item.fact_id,
-                            item.document_id,
-                            item.page_number,
-                            item.status,
-                            item.method,
-                            item.rationale,
-                            item.page_hash,
-                            now,
+                for batch in (first_batch, *batches):
+                    unique_rows: dict[str, VerificationOutcome] = {}
+                    for outcome in batch:
+                        if outcome.collection_id != collection_id:
+                            raise ValueError(
+                                f"Verification {outcome.fact_id} belongs to {outcome.collection_id!r}, "
+                                f"expected {collection_id!r}"
+                            )
+                        digest = hashlib.sha256(outcome.model_dump_json().encode("utf-8")).hexdigest()
+                        prev_digest = seen_digests.get(outcome.fact_id)
+                        if prev_digest is not None:
+                            if prev_digest != digest:
+                                raise ValueError(
+                                    f"Conflicting duplicate verification for fact_id {outcome.fact_id!r}"
+                                )
+                            continue
+                        seen_digests[outcome.fact_id] = digest
+                        unique_rows[outcome.fact_id] = outcome
+
+                    if unique_rows:
+                        conn.executemany(
+                            """
+                            INSERT INTO fact_verifications (
+                                collection_id, fact_id, document_id, page_number,
+                                status, method, rationale, page_hash, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(collection_id, fact_id) DO UPDATE SET
+                                document_id = excluded.document_id,
+                                page_number = excluded.page_number,
+                                status = excluded.status,
+                                method = excluded.method,
+                                rationale = excluded.rationale,
+                                page_hash = excluded.page_hash,
+                                updated_at = excluded.updated_at
+                            """,
+                            [
+                                (
+                                    item.collection_id,
+                                    item.fact_id,
+                                    item.document_id,
+                                    item.page_number,
+                                    item.status,
+                                    item.method,
+                                    item.rationale,
+                                    item.page_hash,
+                                    now,
+                                )
+                                for item in unique_rows.values()
+                            ],
                         )
-                        for item in seen.values()
-                    ],
-                )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -315,74 +390,145 @@ class IntelligenceStore:
         facts: Iterable[FactRecord],
         *,
         page_hashes: Mapping[tuple[str, int], str] | None = None,
+        reader: CollectionReader | None = None,
     ) -> None:
-        """Persist contextually extracted LLM facts while rejecting conflicting duplicate IDs."""
+        """Persist LLM facts in bounded batches inside one transaction, rejecting conflicts."""
         _require_nonblank(collection_id, "collection_id")
-        batch_map: dict[str, FactRecord] = {}
-        for fact in facts:
-            if fact.collection_id != collection_id:
-                raise ValueError(
-                    f"Fact {fact.fact_id} belongs to {fact.collection_id!r}, "
-                    f"expected {collection_id!r}"
-                )
-            prev = batch_map.get(fact.fact_id)
-            if prev is not None and prev != fact:
-                raise ValueError(f"Conflicting duplicate fact_id {fact.fact_id!r} in batch")
-            batch_map[fact.fact_id] = fact
-        if not batch_map:
+        if reader is not None and reader.collection_id != collection_id:
+            raise ValueError(
+                f"Reader belongs to {reader.collection_id!r}, expected {collection_id!r}"
+            )
+        if page_hashes is not None:
+            for key, value in page_hashes.items():
+                _require_nonblank(value, f"page_hashes[{key!r}]")
+
+        batches = _batched(facts, _STREAM_BATCH_SIZE)
+        first_batch = next(batches, None)
+        if not first_batch:
             return
+
+        page_hash_cache = _PageHashCache(reader) if reader is not None else None
 
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                existing: dict[str, FactRecord] = {}
-                for id_chunk in _batched(batch_map.keys(), _STREAM_BATCH_SIZE):
-                    placeholders = ",".join("?" for _ in id_chunk)
-                    rows = conn.execute(
-                        f"SELECT fact_id, payload_json FROM llm_facts "
-                        f"WHERE collection_id = ? AND fact_id IN ({placeholders})",
-                        (collection_id, *id_chunk),
-                    ).fetchall()
-                    for fid, payload_json in rows:
-                        existing[fid] = FactRecord.model_validate_json(payload_json)
-
-                to_insert: list[tuple[str, str, str, int, str, str]] = []
-                for fid, fact in batch_map.items():
-                    if fid in existing:
-                        if existing[fid] != fact:
+                for batch in (first_batch, *batches):
+                    batch_map: dict[str, FactRecord] = {}
+                    for fact in batch:
+                        if fact.collection_id != collection_id:
                             raise ValueError(
-                                f"Conflicting existing fact for collection={collection_id!r}, "
-                                f"fact_id={fid!r}"
+                                f"Fact {fact.fact_id} belongs to {fact.collection_id!r}, "
+                                f"expected {collection_id!r}"
                             )
-                        continue
-                    page_hash = ""
-                    if page_hashes is not None:
-                        page_hash = page_hashes.get((fact.document_id, fact.page_number), "")
-                    to_insert.append(
-                        (
-                            fact.collection_id,
-                            fact.fact_id,
-                            fact.document_id,
-                            fact.page_number,
-                            fact.model_dump_json(),
-                            page_hash,
-                        )
-                    )
+                        prev = batch_map.get(fact.fact_id)
+                        if prev is not None and prev != fact:
+                            raise ValueError(
+                                f"Conflicting duplicate fact_id {fact.fact_id!r} in batch"
+                            )
+                        batch_map[fact.fact_id] = fact
 
-                if to_insert:
-                    conn.executemany(
-                        """
-                        INSERT INTO llm_facts (
-                            collection_id, fact_id, document_id, page_number, payload_json, page_hash
+                    placeholders = ",".join("?" for _ in batch_map)
+                    rows = conn.execute(
+                        f"SELECT fact_id, payload_json, page_hash FROM llm_facts "
+                        f"WHERE collection_id = ? AND fact_id IN ({placeholders})",
+                        (collection_id, *batch_map.keys()),
+                    ).fetchall()
+                    existing: dict[str, tuple[FactRecord, str | None]] = {
+                        fid: (FactRecord.model_validate_json(payload_json), stored_hash)
+                        for fid, payload_json, stored_hash in rows
+                    }
+
+                    to_insert: list[tuple[str, str, str, int, str, str | None]] = []
+                    to_update_hashes: list[tuple[str, str, str]] = []
+                    for fid, fact in batch_map.items():
+                        page_key = (fact.document_id, fact.page_number)
+                        resolved_hash: str | None = None
+                        if page_hashes is not None and page_key in page_hashes:
+                            resolved_hash = page_hashes[page_key]
+                        elif page_hash_cache is not None:
+                            resolved_hash = page_hash_cache.get_hash(*page_key)
+
+                        if fid in existing:
+                            existing_fact, existing_hash = existing[fid]
+                            if existing_fact != fact:
+                                raise ValueError(
+                                    f"Conflicting existing fact for collection={collection_id!r}, "
+                                    f"fact_id={fid!r}"
+                                )
+                            if resolved_hash is not None and existing_hash != resolved_hash:
+                                to_update_hashes.append((resolved_hash, collection_id, fid))
+                            continue
+
+                        to_insert.append(
+                            (
+                                fact.collection_id,
+                                fact.fact_id,
+                                fact.document_id,
+                                fact.page_number,
+                                fact.model_dump_json(),
+                                resolved_hash,
+                            )
                         )
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        to_insert,
-                    )
+
+                    if to_insert:
+                        conn.executemany(
+                            """
+                            INSERT INTO llm_facts (
+                                collection_id, fact_id, document_id, page_number,
+                                payload_json, page_hash
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            to_insert,
+                        )
+                    if to_update_hashes:
+                        conn.executemany(
+                            """
+                            UPDATE llm_facts
+                            SET page_hash = ?
+                            WHERE collection_id = ? AND fact_id = ?
+                            """,
+                            to_update_hashes,
+                        )
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+
+    def _iter_llm_fact_rows(
+        self,
+        collection_id: str,
+        *,
+        document_id: str | None = None,
+    ) -> Iterator[tuple[FactRecord, str | None]]:
+        _require_nonblank(collection_id, "collection_id")
+        if document_id is not None:
+            _require_nonblank(document_id, "document_id")
+            sql = """
+                SELECT payload_json, page_hash
+                FROM llm_facts
+                WHERE collection_id = ? AND document_id = ?
+                ORDER BY page_number, fact_id
+            """
+            params: tuple[object, ...] = (collection_id, document_id)
+        else:
+            sql = """
+                SELECT payload_json, page_hash
+                FROM llm_facts
+                WHERE collection_id = ?
+                ORDER BY document_id, page_number, fact_id
+            """
+            params = (collection_id,)
+
+        for payload_json, stored_hash in self._stream(sql, params):
+            fact = FactRecord.model_validate_json(payload_json)
+            if fact.collection_id != collection_id:
+                raise ValueError(
+                    f"Stored fact {fact.fact_id} belongs to {fact.collection_id!r}, "
+                    f"expected {collection_id!r}"
+                )
+            normalized_hash = stored_hash if _is_valid_hash(stored_hash) else None
+            yield fact, normalized_hash
 
     def iter_llm_facts(
         self,
@@ -391,33 +537,71 @@ class IntelligenceStore:
         document_id: str | None = None,
     ) -> Iterator[FactRecord]:
         """Stream stored LLM FactRecord values scoped to one collection."""
-        _require_nonblank(collection_id, "collection_id")
+        for fact, _ in self._iter_llm_fact_rows(collection_id, document_id=document_id):
+            yield fact
+
+    def find_stale_facts(
+        self,
+        reader: CollectionReader,
+        *,
+        document_id: str | None = None,
+    ) -> StaleArtifactReport:
+        """Inspect persisted verifications and LLM facts for stale or missing page hashes."""
+        collection_id = _require_nonblank(reader.collection_id, "collection_id")
         if document_id is not None:
             _require_nonblank(document_id, "document_id")
-            sql = """
-                SELECT payload_json
+            ver_sql = """
+                SELECT fact_id, document_id, page_number, page_hash
+                FROM fact_verifications
+                WHERE collection_id = ? AND document_id = ?
+                ORDER BY page_number, fact_id
+            """
+            llm_sql = """
+                SELECT fact_id, document_id, page_number, page_hash
                 FROM llm_facts
                 WHERE collection_id = ? AND document_id = ?
                 ORDER BY page_number, fact_id
             """
             params: tuple[object, ...] = (collection_id, document_id)
         else:
-            sql = """
-                SELECT payload_json
+            ver_sql = """
+                SELECT fact_id, document_id, page_number, page_hash
+                FROM fact_verifications
+                WHERE collection_id = ?
+                ORDER BY document_id, page_number, fact_id
+            """
+            llm_sql = """
+                SELECT fact_id, document_id, page_number, page_hash
                 FROM llm_facts
                 WHERE collection_id = ?
                 ORDER BY document_id, page_number, fact_id
             """
             params = (collection_id,)
 
-        for (payload_json,) in self._stream(sql, params):
-            fact = FactRecord.model_validate_json(payload_json)
-            if fact.collection_id != collection_id:
-                raise ValueError(
-                    f"Stored fact {fact.fact_id} belongs to {fact.collection_id!r}, "
-                    f"expected {collection_id!r}"
-                )
-            yield fact
+        page_hashes = _PageHashCache(reader)
+        stale_verifications: list[str] = []
+        for fact_id, doc_id, page_num, stored_hash in self._stream(ver_sql, params):
+            current_hash = page_hashes.get_hash(doc_id, page_num)
+            if current_hash is None or not _is_valid_hash(stored_hash) or stored_hash != current_hash:
+                stale_verifications.append(fact_id)
+
+        stale_llm: list[str] = []
+        missing_hash_llm: list[str] = []
+        for fact_id, doc_id, page_num, stored_hash in self._stream(llm_sql, params):
+            if not _is_valid_hash(stored_hash):
+                stale_llm.append(fact_id)
+                missing_hash_llm.append(fact_id)
+                continue
+            current_hash = page_hashes.get_hash(doc_id, page_num)
+            if current_hash is None or stored_hash != current_hash:
+                stale_llm.append(fact_id)
+
+        return StaleArtifactReport(
+            collection_id=collection_id,
+            stale_verification_fact_ids=tuple(stale_verifications),
+            stale_llm_fact_ids=tuple(stale_llm),
+            missing_hash_llm_fact_ids=tuple(missing_hash_llm),
+        )
 
     def iter_merged_facts(
         self,
@@ -426,15 +610,16 @@ class IntelligenceStore:
         document_id: str | None = None,
         include_rejected: bool = True,
     ) -> Iterator[FactRecord]:
-        """Stream deterministic + LLM facts with verification overlays applied lazily."""
+        """Stream fresh deterministic + LLM facts with hash-validated verification overlays."""
         collection_id = _require_nonblank(reader.collection_id, "collection_id")
         if document_id is not None:
             _require_nonblank(document_id, "document_id")
 
+        page_hashes = _PageHashCache(reader)
         seen_fact_ids: set[str] = set()
 
         for batch in _batched(reader.iter_facts(document_id=document_id), _STREAM_BATCH_SIZE):
-            statuses = self._fetch_verification_statuses(
+            verifications = self._fetch_verifications_for_batch(
                 collection_id, [fact.fact_id for fact in batch]
             )
             for fact in batch:
@@ -447,35 +632,75 @@ class IntelligenceStore:
                     continue
                 seen_fact_ids.add(fact.fact_id)
 
-                overlay = statuses.get(fact.fact_id)
-                merged = (
-                    fact.model_copy(update={"verification_status": overlay})
-                    if overlay is not None and overlay != fact.verification_status
-                    else fact
-                )
+                merged = fact
+                stored_ver = verifications.get(fact.fact_id)
+                if stored_ver is not None:
+                    stored_status, stored_hash = stored_ver
+                    current_hash = page_hashes.get_hash(fact.document_id, fact.page_number)
+                    if current_hash is not None and _is_valid_hash(stored_hash) and stored_hash == current_hash:
+                        if stored_status != fact.verification_status:
+                            merged = fact.model_copy(update={"verification_status": stored_status})
+                    else:
+                        logger.warning(
+                            "Ignoring stale verification outcome for fact %s on (%s, %s)",
+                            fact.fact_id,
+                            fact.document_id,
+                            fact.page_number,
+                        )
+
                 if not include_rejected and merged.verification_status == "rejected":
                     continue
                 yield merged
 
         for batch in _batched(
-            self.iter_llm_facts(collection_id, document_id=document_id), _STREAM_BATCH_SIZE
+            self._iter_llm_fact_rows(collection_id, document_id=document_id),
+            _STREAM_BATCH_SIZE,
         ):
-            unseen = [fact for fact in batch if fact.fact_id not in seen_fact_ids]
-            if not unseen:
+            fresh_facts: list[tuple[FactRecord, str]] = []
+            for fact, stored_hash in batch:
+                if fact.fact_id in seen_fact_ids:
+                    continue
+                current_hash = page_hashes.get_hash(fact.document_id, fact.page_number)
+                if current_hash is None or not _is_valid_hash(stored_hash) or stored_hash != current_hash:
+                    logger.warning(
+                        "Excluding stale or unhashed LLM fact %s on (%s, %s)",
+                        fact.fact_id,
+                        fact.document_id,
+                        fact.page_number,
+                    )
+                    continue
+                fresh_facts.append((fact, current_hash))
+
+            if not fresh_facts:
                 continue
-            statuses = self._fetch_verification_statuses(
-                collection_id, [fact.fact_id for fact in unseen]
+
+            verifications = self._fetch_verifications_for_batch(
+                collection_id, [fact.fact_id for fact, _ in fresh_facts]
             )
-            for fact in unseen:
+            for fact, current_hash in fresh_facts:
                 if fact.fact_id in seen_fact_ids:
                     continue
                 seen_fact_ids.add(fact.fact_id)
-                overlay = statuses.get(fact.fact_id)
-                merged = (
-                    fact.model_copy(update={"verification_status": overlay})
-                    if overlay is not None and overlay != fact.verification_status
-                    else fact
-                )
+
+                merged = fact
+                stored_ver = verifications.get(fact.fact_id)
+                if stored_ver is not None:
+                    stored_status, stored_ver_hash = stored_ver
+                    if _is_valid_hash(stored_ver_hash) and stored_ver_hash == current_hash:
+                        if stored_status != fact.verification_status:
+                            merged = fact.model_copy(update={"verification_status": stored_status})
+                    else:
+                        logger.warning(
+                            "Ignoring stale verification outcome for LLM fact %s on (%s, %s)",
+                            fact.fact_id,
+                            fact.document_id,
+                            fact.page_number,
+                        )
+                        if fact.verification_status != "unverified":
+                            merged = fact.model_copy(update={"verification_status": "unverified"})
+                elif fact.verification_status != "unverified":
+                    merged = fact.model_copy(update={"verification_status": "unverified"})
+
                 if not include_rejected and merged.verification_status == "rejected":
                     continue
                 yield merged
@@ -602,35 +827,37 @@ class IntelligenceStore:
                 raise
 
     def save_api_usage(self, entries: Iterable[ApiUsageEntry]) -> None:
-        """Atomically persist a batch of ApiUsageEntry records."""
-        items = list(entries)
-        if not items:
+        """Atomically persist ApiUsageEntry records in bounded batches."""
+        batches = _batched(entries, _STREAM_BATCH_SIZE)
+        first_batch = next(batches, None)
+        if not first_batch:
             return
         now = _utc_now()
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.executemany(
-                    """
-                    INSERT INTO api_usage_log (
-                        collection_id, operation, model,
-                        prompt_tokens, completion_tokens, estimated_cost_usd, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (
-                            entry.collection_id,
-                            entry.operation,
-                            entry.model,
-                            entry.prompt_tokens,
-                            entry.completion_tokens,
-                            entry.estimated_cost_usd,
-                            entry.created_at or now,
+                for batch in (first_batch, *batches):
+                    conn.executemany(
+                        """
+                        INSERT INTO api_usage_log (
+                            collection_id, operation, model,
+                            prompt_tokens, completion_tokens, estimated_cost_usd, created_at
                         )
-                        for entry in items
-                    ],
-                )
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                entry.collection_id,
+                                entry.operation,
+                                entry.model,
+                                entry.prompt_tokens,
+                                entry.completion_tokens,
+                                entry.estimated_cost_usd,
+                                entry.created_at or now,
+                            )
+                            for entry in batch
+                        ],
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
