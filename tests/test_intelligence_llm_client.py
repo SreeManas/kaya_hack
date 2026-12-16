@@ -17,6 +17,7 @@ from intelligence.config import IntelligenceConfig
 from intelligence.llm_client import (
     ChatGenerationResult,
     ModelPricing,
+    OpenAIAccountingError,
     OpenAIAuthenticationError,
     OpenAIBudgetExceededError,
     OpenAIConfigurationError,
@@ -320,7 +321,7 @@ def test_token_cost_accounting_and_store_persistence_and_failure_resilience(tmp_
 
     asyncio.run(_run_budget_calls())
 
-    # Usage persistence failure does not discard successful response or leak API key.
+    # Usage persistence failure transitions reservation to reconciliation_pending without losing result or leaking key.
     def failing_record(*args, **kwargs):
         raise RuntimeError("sqlite locked with sk-test-secret-key-1234567890")
 
@@ -337,9 +338,11 @@ def test_token_cost_accounting_and_store_persistence_and_failure_resilience(tmp_
             )
         )
     assert res2.text == "Answer"
+    assert res2.accounting_status == "reconciliation_pending"
     assert "sk-test-secret" not in caplog.text
     assert "[REDACTED]" in caplog.text
     assert store.get_active_reservations("col_resilient") == ()
+    assert len(store.get_pending_reservations("col_resilient")) == 1
 
 
 def test_retries_on_rate_limit_server_and_timeout_errors_with_backoff(tmp_path):
@@ -644,7 +647,7 @@ def test_reservation_released_on_auth_failure_retry_exhaustion_and_cancellation(
         asyncio.run(c_rl.generate(system_prompt="sys", user_prompt="u", collection_id="col_rel", max_output_tokens=800))
     assert store.get_active_reservations("col_rel") == ()
 
-    # 3) Async cancellation during active request propagates and releases reservation
+    # 3) Async cancellation during in-flight provider call marks reservation reconciliation_pending
     started = asyncio.Event()
     never = asyncio.Event()
 
@@ -655,7 +658,7 @@ def test_reservation_released_on_auth_failure_retry_exhaustion_and_cancellation(
 
     c_cancel = OpenAIClient(cfg, store=store, client=_FakeAsyncOpenAI(create_handler=hang_handler))
 
-    async def _run_cancel():
+    async def _run_cancel_in_flight():
         task = asyncio.create_task(
             c_cancel.generate(system_prompt="sys", user_prompt="u", collection_id="col_rel", max_output_tokens=800)
         )
@@ -665,8 +668,46 @@ def test_reservation_released_on_auth_failure_retry_exhaustion_and_cancellation(
         with pytest.raises(asyncio.CancelledError):
             await task
         assert store.get_active_reservations("col_rel") == ()
+        pending = store.get_pending_reservations("col_rel")
+        assert len(pending) == 1
+        assert pending[0].pending_payload is not None
+        assert pending[0].pending_payload.usage_known is False
 
-    asyncio.run(_run_cancel())
+    asyncio.run(_run_cancel_in_flight())
+
+    # 4) Async cancellation BEFORE provider request starts (waiting on semaphore) releases reservation cleanly
+    cfg_seq = _make_config(tmp_path, max_tokens=1000, max_concurrency=1)
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def blocking_first(kw):
+        first_entered.set()
+        await release_first.wait()
+        return _fake_completion(prompt_tokens=10, completion_tokens=10)
+
+    c_wait = OpenAIClient(cfg_seq, store=store, client=_FakeAsyncOpenAI(create_handler=blocking_first))
+
+    async def _run_cancel_waiting():
+        t_first = asyncio.create_task(
+            c_wait.generate(system_prompt="sys", user_prompt="first", collection_id="col_sem_cancel", max_output_tokens=200)
+        )
+        await first_entered.wait()
+        t_second = asyncio.create_task(
+            c_wait.generate(system_prompt="sys", user_prompt="second", collection_id="col_sem_cancel", max_output_tokens=200)
+        )
+        await asyncio.sleep(0)
+        assert len(store.get_active_reservations("col_sem_cancel")) == 2
+        t_second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_second
+        # Second reservation released safely because provider call never started
+        assert len(store.get_active_reservations("col_sem_cancel")) == 1
+        assert store.get_pending_reservations("col_sem_cancel") == ()
+        release_first.set()
+        await t_first
+        assert store.get_active_reservations("col_sem_cancel") == ()
+
+    asyncio.run(_run_cancel_waiting())
 
 
 def test_cost_budget_with_known_and_unknown_pricing(tmp_path):
@@ -737,3 +778,93 @@ def test_event_loop_ownership_and_idempotent_close(tmp_path):
         asyncio.run(reusable.generate(system_prompt="sys", user_prompt="loop2"))
     with pytest.raises(OpenAIConfigurationError, match="event loop that owns it"):
         asyncio.run(reusable.aclose())
+
+
+def test_reconciliation_failure_pending_persistence_and_recovery_flow(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=500, max_cost_usd=0.0010)
+    store = IntelligenceStore(cfg)
+    pricing = {"gpt-4o-mini": ModelPricing(input_cost_per_1m_tokens=1.0, output_cost_per_1m_tokens=2.0)}
+
+    original_reconcile = store.reconcile_reservation
+
+    def broken_reconcile(*args, **kwargs):
+        raise RuntimeError("transient sqlite write error")
+
+    store.reconcile_reservation = broken_reconcile  # type: ignore[method-assign]
+    sdk = _FakeAsyncOpenAI(
+        create_handler=lambda kw: _fake_completion(model="gpt-4o-mini", prompt_tokens=200, completion_tokens=200)
+    )  # 400 tokens, cost = 200*1/1e6 + 200*2/1e6 = $0.0006
+    client = OpenAIClient(cfg, store=store, pricing=pricing, client=sdk)
+
+    async def _run():
+        res = await client.generate(
+            system_prompt="sys",
+            user_prompt="u1",
+            collection_id="col_recov",
+            operation="qa",
+            max_output_tokens=300,
+        )
+        assert res.accounting_status == "reconciliation_pending"
+        assert res.total_tokens == 400
+        assert res.estimated_cost_usd == pytest.approx(0.0006)
+
+        # Pending reservation remains visible and blocks another 200-token call (only 100 left)
+        pending = store.get_pending_reservations("col_recov")
+        assert len(pending) == 1
+        assert pending[0].pending_payload is not None
+        assert pending[0].pending_payload.total_tokens == 400
+
+        with pytest.raises(OpenAIBudgetExceededError, match="token budget"):
+            await client.generate(
+                system_prompt="sys",
+                user_prompt="u2",
+                collection_id="col_recov",
+                operation="qa",
+                max_output_tokens=200,
+            )
+
+    asyncio.run(_run())
+
+    # Restore reconcile and recover pending reservation idempotently
+    store.reconcile_reservation = original_reconcile  # type: ignore[method-assign]
+    assert store.retry_pending_reconciliation("col_recov") == 1
+    assert store.retry_pending_reconciliation("col_recov") == 0
+    assert store.get_pending_reservations("col_recov") == ()
+    totals = store.get_api_usage_totals("col_recov")
+    assert totals.request_count == 1
+    assert totals.total_tokens == 400
+    assert totals.estimated_cost_usd == pytest.approx(0.0006)
+
+
+def test_double_accounting_failure_raises_without_releasing_reservation(tmp_path, caplog):
+    cfg = _make_config(tmp_path, max_tokens=500)
+    store = IntelligenceStore(cfg)
+
+    store.reconcile_reservation = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("reconcile fail sk-test-secret-key-1234567890"))  # type: ignore[method-assign]
+    store.mark_reservation_pending = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("pending fail sk-test-secret-key-1234567890"))  # type: ignore[method-assign]
+
+    sdk = _FakeAsyncOpenAI(create_handler=lambda kw: _fake_completion(content="Model answer", prompt_tokens=150, completion_tokens=50))
+    client = OpenAIClient(cfg, store=store, client=sdk)
+
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(OpenAIAccountingError) as exc_info:
+            asyncio.run(
+                client.generate(
+                    system_prompt="sys",
+                    user_prompt="u",
+                    collection_id="col_double_fail",
+                    operation="qa",
+                    max_output_tokens=300,
+                )
+            )
+
+    assert exc_info.value.result.text == "Model answer"
+    assert exc_info.value.result.total_tokens == 200
+    assert "sk-test-secret" not in str(exc_info.value)
+    assert "sk-test-secret" not in caplog.text
+    assert "[REDACTED]" in caplog.text
+
+    # Reservation must NOT be released; remains active to protect remaining budget
+    active = store.get_active_reservations("col_double_fail")
+    assert len(active) == 1
+    assert active[0].reservation_id == exc_info.value.reservation.reservation_id

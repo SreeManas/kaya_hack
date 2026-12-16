@@ -9,7 +9,8 @@ import random
 import re
 import threading
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, Generic, Self, TypeVar
+from datetime import datetime, timezone
+from typing import Any, Generic, Literal, Self, TypeVar
 
 import openai
 from openai import AsyncOpenAI
@@ -18,7 +19,12 @@ from pydantic import BaseModel, Field, SerializeAsAny, ValidationError, model_va
 from core.models import Contract, Count, NonBlank
 from intelligence.config import IntelligenceConfig
 from intelligence.schemas import TokenUsage
-from intelligence.store import BudgetExceededError, BudgetReservation, IntelligenceStore
+from intelligence.store import (
+    BudgetExceededError,
+    BudgetReservation,
+    IntelligenceStore,
+    PendingReconciliationPayload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +74,21 @@ class OpenAIProviderError(OpenAIClientError):
     """Permanent provider API error or invalid/empty response."""
 
 
+class OpenAIAccountingError(OpenAIClientError):
+    """Critical failure when neither usage reconciliation nor pending persistence succeeded."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        result: ChatGenerationResult[Any],
+        reservation: BudgetReservation,
+    ) -> None:
+        super().__init__(message)
+        self.result = result
+        self.reservation = reservation
+
+
 class ModelPricing(Contract):
     """Explicit per-1M-token USD pricing for a single model."""
 
@@ -87,6 +108,7 @@ class ChatGenerationResult(Contract, Generic[TModel]):
     estimated_cost_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     usage_known: bool = True
     cost_known: bool = False
+    accounting_status: Literal["untracked", "reconciled", "reconciliation_pending"] = "untracked"
 
     @model_validator(mode="after")
     def validate_usage_fields(self) -> Self:
@@ -279,6 +301,8 @@ class OpenAIClient:
     ) -> BudgetReservation | None:
         if self._store is None or collection_id is None:
             return None
+        # TODO(Sprint B2+): Estimate/reserve input prompt tokens in addition to max_output_tokens
+        # before claiming strict total-token budget enforcement.
         rate = self._lookup_pricing(requested_model)
         output_rate = rate.output_cost_per_1m_tokens if rate is not None else None
         ttl_seconds = max(
@@ -305,9 +329,9 @@ class OpenAIClient:
         self,
         reservation: BudgetReservation | None,
         result: ChatGenerationResult[Any],
-    ) -> None:
+    ) -> ChatGenerationResult[Any]:
         if self._store is None or reservation is None:
-            return
+            return result
         try:
             self._store.reconcile_reservation(
                 reservation.reservation_id,
@@ -320,14 +344,86 @@ class OpenAIClient:
                 usage_known=result.usage_known,
                 cost_known=result.cost_known,
             )
-        except Exception as exc:
+            return result.model_copy(update={"accounting_status": "reconciled"})
+        except Exception as reconcile_exc:
             logger.warning(
-                "Failed to reconcile API usage for collection=%r operation=%r: %s",
+                "Failed to reconcile API usage for collection=%r operation=%r reservation=%s: %s",
                 reservation.collection_id,
                 reservation.operation,
+                reservation.reservation_id,
+                _redact(f"{type(reconcile_exc).__name__}: {reconcile_exc}", self._secret),
+            )
+            pending_payload = PendingReconciliationPayload(
+                model=result.model,
+                operation=reservation.operation,
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+                total_tokens=result.total_tokens,
+                usage_known=result.usage_known,
+                estimated_cost_usd=result.estimated_cost_usd,
+                cost_known=result.cost_known,
+                recorded_at=datetime.now(timezone.utc).isoformat(),
+            )
+            try:
+                self._store.mark_reservation_pending(
+                    reservation.reservation_id,
+                    reservation.collection_id,
+                    pending_payload,
+                )
+                return result.model_copy(update={"accounting_status": "reconciliation_pending"})
+            except Exception as pending_exc:
+                # Never release a reservation after a completed provider call.
+                logger.error(
+                    "CRITICAL: Failed both reconciliation and pending-state persistence for "
+                    "collection=%r operation=%r reservation=%s model=%r usage_known=%s "
+                    "prompt_tokens=%s completion_tokens=%s: %s",
+                    reservation.collection_id,
+                    reservation.operation,
+                    reservation.reservation_id,
+                    result.model,
+                    result.usage_known,
+                    result.prompt_tokens,
+                    result.completion_tokens,
+                    _redact(f"{type(pending_exc).__name__}: {pending_exc}", self._secret),
+                )
+                raise OpenAIAccountingError(
+                    f"Provider call succeeded for reservation {reservation.reservation_id}, "
+                    f"but both usage reconciliation and pending-state persistence failed.",
+                    result=result,
+                    reservation=reservation,
+                ) from pending_exc
+
+    def _mark_pending_unknown_on_cancel(
+        self,
+        reservation: BudgetReservation | None,
+        requested_model: str,
+    ) -> None:
+        if self._store is None or reservation is None:
+            return
+        payload = PendingReconciliationPayload(
+            model=requested_model,
+            operation=reservation.operation,
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            usage_known=False,
+            estimated_cost_usd=None,
+            cost_known=False,
+            recorded_at=datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            self._store.mark_reservation_pending(
+                reservation.reservation_id,
+                reservation.collection_id,
+                payload,
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to mark cancelled in-flight reservation %s pending for collection=%r: %s",
+                reservation.reservation_id,
+                reservation.collection_id,
                 _redact(f"{type(exc).__name__}: {exc}", self._secret),
             )
-            self._release_reservation_safely(reservation)
 
     def _release_reservation_safely(self, reservation: BudgetReservation | None) -> None:
         if self._store is None or reservation is None:
@@ -430,6 +526,7 @@ class OpenAIClient:
 
         max_attempts = 1 + self._config.llm_max_retries
         completion: Any = None
+        provider_call_in_flight = False
 
         try:
             for attempt in range(max_attempts):
@@ -437,6 +534,7 @@ class OpenAIClient:
                     async with semaphore:
                         if self._closed:
                             raise OpenAIConfigurationError("OpenAIClient has been closed.")
+                        provider_call_in_flight = True
                         if response_schema is not None:
                             completion = await self._client.chat.completions.parse(
                                 response_format=response_schema,
@@ -449,12 +547,19 @@ class OpenAIClient:
                             )
                         else:
                             completion = await self._client.chat.completions.create(**kwargs)
+                        provider_call_in_flight = False
                     break
                 except asyncio.CancelledError:
+                    if provider_call_in_flight:
+                        self._mark_pending_unknown_on_cancel(reservation, resolved_model)
+                    else:
+                        self._release_reservation_safely(reservation)
                     raise
                 except OpenAIClientError:
+                    provider_call_in_flight = False
                     raise
                 except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     raise OpenAIAuthenticationError(f"OpenAI authentication failed: {msg}") from exc
                 except (
@@ -462,6 +567,7 @@ class OpenAIClient:
                     openai.ContentFilterFinishReasonError,
                     openai.APIResponseValidationError,
                 ) as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     raise OpenAIStructuredOutputError(f"Invalid structured output from OpenAI: {msg}") from exc
                 except (
@@ -470,9 +576,11 @@ class OpenAIClient:
                     openai.UnprocessableEntityError,
                     openai.ConflictError,
                 ) as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     raise OpenAIProviderError(f"Non-retryable OpenAI request error: {msg}") from exc
                 except openai.RateLimitError as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     if attempt + 1 >= max_attempts:
                         raise OpenAIRateLimitError(
@@ -493,6 +601,7 @@ class OpenAIClient:
                     openai.InternalServerError,
                     TimeoutError,
                 ) as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     if attempt + 1 >= max_attempts:
                         raise OpenAIRetryExhaustedError(
@@ -509,6 +618,7 @@ class OpenAIClient:
                     )
                     await self._sleep_fn(delay)
                 except openai.APIStatusError as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     status_code = getattr(exc, "status_code", 0) or 0
                     if status_code not in _RETRYABLE_STATUS_CODES and status_code < 500:
@@ -533,6 +643,7 @@ class OpenAIClient:
                     )
                     await self._sleep_fn(delay)
                 except openai.OpenAIError as exc:
+                    provider_call_in_flight = False
                     msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
                     raise OpenAIProviderError(f"OpenAI SDK error: {msg}") from exc
 
@@ -542,12 +653,13 @@ class OpenAIClient:
                 response_schema=response_schema,
                 json_object=json_object,
             )
-        except BaseException:
+        except asyncio.CancelledError:
+            raise
+        except Exception:
             self._release_reservation_safely(reservation)
             raise
 
-        self._reconcile_reservation_safely(reservation, result)
-        return result
+        return self._reconcile_reservation_safely(reservation, result)
 
     def _parse_completion(
         self,

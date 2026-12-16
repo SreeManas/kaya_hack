@@ -35,6 +35,7 @@ from intelligence.store import (
     ApiUsageEntry,
     BudgetExceededError,
     IntelligenceStore,
+    PendingReconciliationPayload,
     compute_page_hash,
     list_collections,
 )
@@ -1141,3 +1142,169 @@ def test_legacy_api_usage_log_migration_and_rollback(tmp_path):
     # New unknown-usage row can now be inserted cleanly after migration.
     store.record_api_usage("col_legacy", "qa", None, model="gpt-4o-mini", usage_known=False, cost_known=False)
     assert store.get_api_usage_totals("col_legacy").unknown_usage_count == 1
+
+
+def test_pending_reservations_budget_ttl_recovery_and_isolation(store_env):
+    _, _, _, store = store_env
+    t0 = datetime(2026, 12, 17, 2, 0, 0, tzinfo=timezone.utc)
+
+    # Reserve 300 tokens / $0.0006 on col_pend, then mark reconciliation_pending with actual 400 tokens / $0.0008
+    res = store.reserve_budget(
+        "col_pend",
+        "qa",
+        "gpt-4o-mini",
+        requested_max_output_tokens=300,
+        output_cost_per_1m_tokens=2.0,
+        max_tokens=500,
+        max_cost_usd=0.0010,
+        ttl_seconds=10.0,
+        now=t0,
+    )
+    payload = PendingReconciliationPayload(
+        model="gpt-4o-mini",
+        operation="qa",
+        prompt_tokens=250,
+        completion_tokens=150,
+        total_tokens=400,
+        usage_known=True,
+        estimated_cost_usd=0.0008,
+        cost_known=True,
+        recorded_at=t0.isoformat(),
+    )
+    pending_res = store.mark_reservation_pending(res.reservation_id, "col_pend", payload)
+    assert pending_res.status == "reconciliation_pending"
+    assert store.get_active_reservations("col_pend") == ()
+    assert len(store.get_pending_reservations("col_pend")) == 1
+    assert store.get_pending_reservations("col_other") == ()
+
+    # TTL expiry far in the future does NOT expire pending reservation
+    expired_count = store.expire_stale_reservations("col_pend", now=t0 + timedelta(days=30))
+    assert expired_count == 0
+    assert len(store.get_pending_reservations("col_pend")) == 1
+
+    # Pending reservation continues counting against token budget (400 used, only 100 left)
+    with pytest.raises(BudgetExceededError, match="insufficient remaining token budget"):
+        store.reserve_budget(
+            "col_pend",
+            "qa",
+            "gpt-4o-mini",
+            requested_max_output_tokens=150,
+            output_cost_per_1m_tokens=2.0,
+            max_tokens=500,
+            max_cost_usd=0.0010,
+            now=t0 + timedelta(days=30),
+        )
+
+    # Pending reservation continues counting against cost budget ($0.0008 used, only $0.0002 left)
+    with pytest.raises(BudgetExceededError, match="insufficient remaining cost budget"):
+        store.reserve_budget(
+            "col_pend",
+            "qa",
+            "gpt-4o-mini",
+            requested_max_output_tokens=150,
+            output_cost_per_1m_tokens=2.0,
+            max_tokens=10_000,
+            max_cost_usd=0.0010,
+            now=t0 + timedelta(days=30),
+        )
+
+    # Unrelated collection is isolated
+    r_other = store.reserve_budget(
+        "col_other",
+        "qa",
+        "gpt-4o-mini",
+        requested_max_output_tokens=450,
+        max_tokens=500,
+        now=t0,
+    )
+    store.release_reservation(r_other.reservation_id, "col_other")
+
+    # Recovery reconciles pending reservation idempotently without duplicate rows
+    assert store.retry_pending_reconciliation("col_pend") == 1
+    assert store.retry_pending_reconciliation("col_pend") == 0
+    assert store.get_pending_reservations("col_pend") == ()
+
+    entries = list(store.iter_api_usage("col_pend"))
+    assert len(entries) == 1
+    assert entries[0].prompt_tokens == 250
+    assert entries[0].completion_tokens == 150
+    assert entries[0].estimated_cost_usd == pytest.approx(0.0008)
+
+    totals = store.get_api_usage_totals("col_pend")
+    assert totals.request_count == 1
+    assert totals.total_tokens == 400
+
+
+def test_legacy_reservation_table_migration_and_idempotency(tmp_path):
+    core_cfg = Config(
+        database_path=tmp_path / "db" / "ledis.sqlite3",
+        processed_dir=tmp_path / "processed",
+    )
+    ai_cfg = IntelligenceConfig.from_core(core_cfg)
+    db_path = core_cfg.processed_dir / "intelligence.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Simulate B1.4 pre-B1.4.1 schema (no pending_payload_json, no reconciliation_pending in CHECK, no reservation_id on api_usage_log)
+    with closing(_connect(db_path)) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.executescript(
+            """
+            CREATE TABLE api_usage_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collection_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                estimated_cost_usd REAL,
+                usage_known INTEGER NOT NULL DEFAULT 1,
+                cost_known INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            ) STRICT;
+            CREATE TABLE api_usage_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                collection_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                model TEXT NOT NULL,
+                reserved_tokens INTEGER NOT NULL,
+                reserved_cost_usd REAL NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active', 'reconciled', 'released', 'expired')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            ) STRICT;
+            INSERT INTO api_usage_reservations (
+                reservation_id, collection_id, operation, model, reserved_tokens, reserved_cost_usd, status, expires_at
+            ) VALUES
+                ('res_active_old', 'col_mig', 'qa', 'gpt-4o-mini', 200, 0.0, 'active', '2099-01-01T00:00:00+00:00'),
+                ('res_done_old', 'col_mig', 'qa', 'gpt-4o-mini', 100, 0.0, 'reconciled', '2099-01-01T00:00:00+00:00');
+            """
+        )
+
+    store = IntelligenceStore(ai_cfg)
+    # Existing rows preserved
+    assert [r.reservation_id for r in store.get_active_reservations("col_mig")] == ["res_active_old"]
+
+    # New reconciliation_pending state works after migration
+    store.mark_reservation_pending(
+        "res_active_old",
+        "col_mig",
+        PendingReconciliationPayload(
+            model="gpt-4o-mini",
+            operation="qa",
+            prompt_tokens=80,
+            completion_tokens=20,
+            total_tokens=100,
+            usage_known=True,
+            estimated_cost_usd=None,
+            cost_known=False,
+            recorded_at="2026-12-17T00:00:00+00:00",
+        ),
+    )
+    assert len(store.get_pending_reservations("col_mig")) == 1
+
+    # Re-initializing IntelligenceStore is idempotent and preserves pending records
+    store_again = IntelligenceStore(ai_cfg)
+    assert len(store_again.get_pending_reservations("col_mig")) == 1
+    assert store_again.retry_pending_reconciliation("col_mig") == 1
+    assert store_again.get_api_usage_totals("col_mig").total_tokens == 100

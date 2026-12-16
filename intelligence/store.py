@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS api_usage_log (
     estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
     usage_known INTEGER NOT NULL DEFAULT 1 CHECK (usage_known IN (0, 1)),
     cost_known INTEGER NOT NULL DEFAULT 1 CHECK (cost_known IN (0, 1)),
+    reservation_id TEXT CHECK (reservation_id IS NULL OR length(trim(reservation_id)) > 0),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) STRICT;
 
@@ -90,7 +91,10 @@ CREATE TABLE IF NOT EXISTS api_usage_reservations (
     model TEXT NOT NULL CHECK (length(trim(model)) > 0),
     reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
     reserved_cost_usd REAL NOT NULL CHECK (reserved_cost_usd >= 0),
-    status TEXT NOT NULL CHECK (status IN ('active', 'reconciled', 'released', 'expired')),
+    status TEXT NOT NULL CHECK (
+        status IN ('active', 'reconciled', 'released', 'expired', 'reconciliation_pending')
+    ),
+    pending_payload_json TEXT CHECK (pending_payload_json IS NULL OR json_valid(pending_payload_json)),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at TEXT NOT NULL,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -170,8 +174,46 @@ class CollectionUsageTotals(Contract):
     unknown_cost_count: Count = 0
 
 
+class PendingReconciliationPayload(Contract):
+    """Durable non-sensitive accounting payload for a reservation awaiting reconciliation."""
+
+    model: NonBlank
+    operation: NonBlank
+    prompt_tokens: Count | None = None
+    completion_tokens: Count | None = None
+    total_tokens: Count | None = None
+    usage_known: bool
+    estimated_cost_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    cost_known: bool
+    recorded_at: NonBlank
+
+    @model_validator(mode="after")
+    def validate_payload(self) -> Self:
+        if self.usage_known:
+            if (
+                self.prompt_tokens is None
+                or self.completion_tokens is None
+                or self.total_tokens is None
+            ):
+                raise ValueError("Known usage payload requires prompt_tokens, completion_tokens, and total_tokens")
+            if self.cost_known and self.estimated_cost_usd is None:
+                raise ValueError("Known cost payload requires estimated_cost_usd")
+            if not self.cost_known and self.estimated_cost_usd is not None:
+                raise ValueError("Unknown cost payload cannot include estimated_cost_usd")
+        else:
+            if (
+                self.prompt_tokens is not None
+                or self.completion_tokens is not None
+                or self.total_tokens is not None
+                or self.estimated_cost_usd is not None
+                or self.cost_known
+            ):
+                raise ValueError("Unknown usage payload must leave token counts, cost, and cost_known unset")
+        return self
+
+
 class BudgetReservation(Contract):
-    """Active collection budget reservation persisted in SQLite."""
+    """Collection budget reservation persisted in SQLite."""
 
     reservation_id: NonBlank
     collection_id: NonBlank
@@ -179,8 +221,15 @@ class BudgetReservation(Contract):
     model: NonBlank
     reserved_tokens: Count
     reserved_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    status: Literal["active", "reconciled", "released", "expired"] = "active"
+    status: Literal[
+        "active",
+        "reconciled",
+        "released",
+        "expired",
+        "reconciliation_pending",
+    ] = "active"
     expires_at: NonBlank
+    pending_payload: PendingReconciliationPayload | None = None
 
 
 class StaleArtifactReport(Contract):
@@ -326,41 +375,157 @@ class IntelligenceStore:
                     raise sqlite3.DatabaseError("WAL unavailable for intelligence database")
                 with conn:
                     conn.executescript("BEGIN IMMEDIATE;\n" + _INTELLIGENCE_SCHEMA)
-                    cols = {row[1] for row in conn.execute("PRAGMA table_info(api_usage_log)").fetchall()}
-                    if "usage_known" not in cols or "cost_known" not in cols:
-                        conn.executescript(
-                            """
-                            BEGIN IMMEDIATE;
-                            CREATE TABLE api_usage_log_v2 (
-                                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
-                                operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
-                                model TEXT NOT NULL CHECK (length(trim(model)) > 0),
-                                prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
-                                completion_tokens INTEGER CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
-                                estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
-                                usage_known INTEGER NOT NULL DEFAULT 1 CHECK (usage_known IN (0, 1)),
-                                cost_known INTEGER NOT NULL DEFAULT 1 CHECK (cost_known IN (0, 1)),
-                                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                            ) STRICT;
-                            INSERT INTO api_usage_log_v2 (
-                                id, collection_id, operation, model,
-                                prompt_tokens, completion_tokens, estimated_cost_usd,
-                                usage_known, cost_known, created_at
-                            )
-                            SELECT
-                                id, collection_id, operation, model,
-                                prompt_tokens, completion_tokens, estimated_cost_usd,
-                                1, 1, created_at
-                            FROM api_usage_log;
-                            DROP TABLE api_usage_log;
-                            ALTER TABLE api_usage_log_v2 RENAME TO api_usage_log;
-                            CREATE INDEX IF NOT EXISTS idx_api_usage_collection
-                                ON api_usage_log(collection_id, id);
-                            """
-                        )
+                self._migrate_usage_tables(conn)
         except (OSError, sqlite3.Error) as exc:
             raise DatabaseInitializationError(f"Cannot initialize {self._path}: {exc}") from exc
+
+    def _migrate_usage_tables(self, conn: sqlite3.Connection) -> None:
+        """Upgrade older B1.2/B1.4 usage and reservation tables atomically and idempotently."""
+        usage_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(api_usage_log)").fetchall()
+        }
+        needs_usage_v2 = "usage_known" not in usage_cols or "cost_known" not in usage_cols
+        needs_reservation_id = "reservation_id" not in usage_cols
+
+        res_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(api_usage_reservations)").fetchall()
+        }
+        res_ddl_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'api_usage_reservations'"
+        ).fetchone()
+        res_ddl = res_ddl_row[0] if res_ddl_row and res_ddl_row[0] else ""
+        needs_res_v2 = (
+            "pending_payload_json" not in res_cols
+            or "reconciliation_pending" not in res_ddl
+        )
+        has_unique_res_idx = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_api_usage_reservation_unique'"
+            ).fetchone()
+            is not None
+        )
+
+        if not (needs_usage_v2 or needs_reservation_id or needs_res_v2 or not has_unique_res_idx):
+            return
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if needs_usage_v2:
+                conn.execute(
+                    """
+                    CREATE TABLE api_usage_log_v2 (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
+                        operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
+                        model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+                        prompt_tokens INTEGER CHECK (prompt_tokens IS NULL OR prompt_tokens >= 0),
+                        completion_tokens INTEGER CHECK (completion_tokens IS NULL OR completion_tokens >= 0),
+                        estimated_cost_usd REAL CHECK (estimated_cost_usd IS NULL OR estimated_cost_usd >= 0),
+                        usage_known INTEGER NOT NULL DEFAULT 1 CHECK (usage_known IN (0, 1)),
+                        cost_known INTEGER NOT NULL DEFAULT 1 CHECK (cost_known IN (0, 1)),
+                        reservation_id TEXT CHECK (reservation_id IS NULL OR length(trim(reservation_id)) > 0),
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    ) STRICT
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO api_usage_log_v2 (
+                        id, collection_id, operation, model,
+                        prompt_tokens, completion_tokens, estimated_cost_usd,
+                        usage_known, cost_known, reservation_id, created_at
+                    )
+                    SELECT
+                        id, collection_id, operation, model,
+                        prompt_tokens, completion_tokens, estimated_cost_usd,
+                        1, 1, NULL, created_at
+                    FROM api_usage_log
+                    """
+                )
+                conn.execute("DROP TABLE api_usage_log")
+                conn.execute("ALTER TABLE api_usage_log_v2 RENAME TO api_usage_log")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_api_usage_collection ON api_usage_log(collection_id, id)"
+                )
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_api_usage_reservation_unique
+                        ON api_usage_log(collection_id, reservation_id)
+                        WHERE reservation_id IS NOT NULL
+                    """
+                )
+            elif needs_reservation_id:
+                conn.execute(
+                    """
+                    ALTER TABLE api_usage_log
+                    ADD COLUMN reservation_id TEXT CHECK (reservation_id IS NULL OR length(trim(reservation_id)) > 0)
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_api_usage_reservation_unique
+                        ON api_usage_log(collection_id, reservation_id)
+                        WHERE reservation_id IS NOT NULL
+                    """
+                )
+
+            if needs_res_v2:
+                conn.execute(
+                    """
+                    CREATE TABLE api_usage_reservations_v2 (
+                        reservation_id TEXT PRIMARY KEY CHECK (length(trim(reservation_id)) > 0),
+                        collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
+                        operation TEXT NOT NULL CHECK (length(trim(operation)) > 0),
+                        model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+                        reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0),
+                        reserved_cost_usd REAL NOT NULL CHECK (reserved_cost_usd >= 0),
+                        status TEXT NOT NULL CHECK (
+                            status IN ('active', 'reconciled', 'released', 'expired', 'reconciliation_pending')
+                        ),
+                        pending_payload_json TEXT CHECK (
+                            pending_payload_json IS NULL OR json_valid(pending_payload_json)
+                        ),
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    ) STRICT
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO api_usage_reservations_v2 (
+                        reservation_id, collection_id, operation, model,
+                        reserved_tokens, reserved_cost_usd, status,
+                        pending_payload_json, created_at, expires_at, updated_at
+                    )
+                    SELECT
+                        reservation_id, collection_id, operation, model,
+                        reserved_tokens, reserved_cost_usd, status,
+                        NULL, created_at, expires_at, updated_at
+                    FROM api_usage_reservations
+                    """
+                )
+                conn.execute("DROP TABLE api_usage_reservations")
+                conn.execute("ALTER TABLE api_usage_reservations_v2 RENAME TO api_usage_reservations")
+                conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_api_reservations_collection_status
+                        ON api_usage_reservations(collection_id, status, expires_at)
+                    """
+                )
+
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_api_usage_reservation_unique
+                    ON api_usage_log(collection_id, reservation_id)
+                    WHERE reservation_id IS NOT NULL
+                """
+            )
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     def _stream(self, sql: str, params: tuple[object, ...]) -> Iterator[tuple]:
         with closing(_connect(self._path)) as conn:
@@ -1192,7 +1357,7 @@ class IntelligenceStore:
         _require_nonblank(collection_id, "collection_id")
         sql = """
             SELECT reservation_id, collection_id, operation, model,
-                   reserved_tokens, reserved_cost_usd, status, expires_at
+                   reserved_tokens, reserved_cost_usd, status, expires_at, pending_payload_json
             FROM api_usage_reservations
             WHERE collection_id = ? AND status = 'active'
             ORDER BY created_at, reservation_id
@@ -1207,6 +1372,40 @@ class IntelligenceStore:
                 reserved_cost_usd=float(row[5]),
                 status=row[6],
                 expires_at=row[7],
+                pending_payload=(
+                    PendingReconciliationPayload.model_validate_json(row[8])
+                    if row[8] is not None
+                    else None
+                ),
+            )
+            for row in self._stream(sql, (collection_id,))
+        )
+
+    def get_pending_reservations(self, collection_id: str) -> tuple[BudgetReservation, ...]:
+        """Return reservations in 'reconciliation_pending' state for a collection."""
+        _require_nonblank(collection_id, "collection_id")
+        sql = """
+            SELECT reservation_id, collection_id, operation, model,
+                   reserved_tokens, reserved_cost_usd, status, expires_at, pending_payload_json
+            FROM api_usage_reservations
+            WHERE collection_id = ? AND status = 'reconciliation_pending'
+            ORDER BY created_at, reservation_id
+        """
+        return tuple(
+            BudgetReservation(
+                reservation_id=row[0],
+                collection_id=row[1],
+                operation=row[2],
+                model=row[3],
+                reserved_tokens=int(row[4]),
+                reserved_cost_usd=float(row[5]),
+                status=row[6],
+                expires_at=row[7],
+                pending_payload=(
+                    PendingReconciliationPayload.model_validate_json(row[8])
+                    if row[8] is not None
+                    else None
+                ),
             )
             for row in self._stream(sql, (collection_id,))
         )
@@ -1224,7 +1423,12 @@ class IntelligenceStore:
         ttl_seconds: float = 180.0,
         now: datetime | None = None,
     ) -> BudgetReservation:
-        """Atomically check collection budgets, expire stale locks, and reserve capacity."""
+        """Atomically check collection budgets, expire stale active locks, and reserve output capacity.
+
+        TODO(Sprint B2+): Add input-token estimation/reservation before production-grade total-token
+        budget guarantees. Currently reservations bound requested max_output_tokens (or a conservative
+        output fallback) only, so large input prompts are reconciled post-response.
+        """
         _require_nonblank(collection_id, "collection_id")
         _require_nonblank(operation, "operation")
         _require_nonblank(model, "model")
@@ -1241,6 +1445,7 @@ class IntelligenceStore:
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                # Never expire 'reconciliation_pending' reservations on TTL.
                 conn.execute(
                     """
                     UPDATE api_usage_reservations
@@ -1267,30 +1472,57 @@ class IntelligenceStore:
                 unknown_usage_count = int(usage_row[2])
                 unknown_cost_count = int(usage_row[3])
 
-                res_row = conn.execute(
+                outstanding_rows = conn.execute(
                     """
-                    SELECT
-                        COALESCE(SUM(reserved_tokens), 0),
-                        COALESCE(SUM(reserved_cost_usd), 0.0)
+                    SELECT status, reserved_tokens, reserved_cost_usd, pending_payload_json
                     FROM api_usage_reservations
-                    WHERE collection_id = ? AND status = 'active'
+                    WHERE collection_id = ? AND status IN ('active', 'reconciliation_pending')
                     """,
                     (collection_id,),
-                ).fetchone()
-                active_tokens = int(res_row[0])
-                active_cost = float(res_row[1])
+                ).fetchall()
+
+                outstanding_tokens = 0
+                outstanding_cost = 0.0
+                pending_unknown_usage = 0
+                pending_unknown_cost = 0
+                for row_status, res_tokens, res_cost, payload_json in outstanding_rows:
+                    if row_status == "active":
+                        outstanding_tokens += int(res_tokens)
+                        outstanding_cost += float(res_cost)
+                    else:
+                        if payload_json is None:
+                            outstanding_tokens += int(res_tokens)
+                            outstanding_cost += float(res_cost)
+                            pending_unknown_usage += 1
+                            pending_unknown_cost += 1
+                        else:
+                            pending_payload = PendingReconciliationPayload.model_validate_json(payload_json)
+                            if pending_payload.usage_known:
+                                assert pending_payload.total_tokens is not None
+                                outstanding_tokens += max(int(res_tokens), pending_payload.total_tokens)
+                            else:
+                                outstanding_tokens += int(res_tokens)
+                                pending_unknown_usage += 1
+
+                            if pending_payload.cost_known:
+                                assert pending_payload.estimated_cost_usd is not None
+                                outstanding_cost += max(float(res_cost), pending_payload.estimated_cost_usd)
+                            else:
+                                outstanding_cost += float(res_cost)
+                                pending_unknown_cost += 1
 
                 if max_tokens is not None:
-                    if unknown_usage_count > 0:
+                    if unknown_usage_count > 0 or pending_unknown_usage > 0:
                         raise BudgetExceededError(
-                            f"Collection {collection_id!r} has {unknown_usage_count} request(s) with unknown token usage; "
+                            f"Collection {collection_id!r} has unresolved/unknown token usage "
+                            f"(logged={unknown_usage_count}, pending={pending_unknown_usage}); "
                             f"cannot safely admit further requests under token budget {max_tokens}."
                         )
-                    remaining_tokens = max_tokens - (persisted_tokens + active_tokens)
+                    remaining_tokens = max_tokens - (persisted_tokens + outstanding_tokens)
                     if remaining_tokens <= 0:
                         raise BudgetExceededError(
                             f"Collection {collection_id!r} exhausted token budget "
-                            f"(used={persisted_tokens}, reserved={active_tokens}, cap={max_tokens})."
+                            f"(used={persisted_tokens}, reserved_or_pending={outstanding_tokens}, cap={max_tokens})."
                         )
                     if requested_max_output_tokens is not None:
                         reserved_tokens = requested_max_output_tokens
@@ -1309,20 +1541,25 @@ class IntelligenceStore:
                     )
 
                 if max_cost_usd is not None:
-                    if unknown_usage_count > 0 or unknown_cost_count > 0:
+                    if (
+                        unknown_usage_count > 0
+                        or unknown_cost_count > 0
+                        or pending_unknown_usage > 0
+                        or pending_unknown_cost > 0
+                    ):
                         raise BudgetExceededError(
-                            f"Collection {collection_id!r} has prior unpriced or unknown-usage request(s); "
+                            f"Collection {collection_id!r} has prior or pending unpriced/unknown-usage request(s); "
                             f"cannot enforce cost budget ${max_cost_usd:.4f}."
                         )
                     if output_cost_per_1m_tokens is None:
                         raise BudgetExceededError(
                             f"Cannot enforce cost budget ${max_cost_usd:.4f} for unpriced model {model!r}."
                         )
-                    remaining_cost = max_cost_usd - (persisted_cost + active_cost)
+                    remaining_cost = max_cost_usd - (persisted_cost + outstanding_cost)
                     if remaining_cost <= 0.0:
                         raise BudgetExceededError(
                             f"Collection {collection_id!r} exhausted cost budget "
-                            f"(used=${persisted_cost:.4f}, reserved=${active_cost:.4f}, cap=${max_cost_usd:.4f})."
+                            f"(used=${persisted_cost:.4f}, reserved_or_pending=${outstanding_cost:.4f}, cap=${max_cost_usd:.4f})."
                         )
                     reserved_cost_usd = (reserved_tokens * output_cost_per_1m_tokens) / 1_000_000.0
                     if requested_max_output_tokens is not None:
@@ -1345,9 +1582,9 @@ class IntelligenceStore:
                     INSERT INTO api_usage_reservations (
                         reservation_id, collection_id, operation, model,
                         reserved_tokens, reserved_cost_usd, status,
-                        created_at, expires_at, updated_at
+                        pending_payload_json, created_at, expires_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?)
                     """,
                     (
                         reservation_id,
@@ -1377,6 +1614,95 @@ class IntelligenceStore:
             expires_at=expires_iso,
         )
 
+    def mark_reservation_pending(
+        self,
+        reservation_id: str,
+        collection_id: str,
+        payload: PendingReconciliationPayload,
+    ) -> BudgetReservation:
+        """Transition a reservation to 'reconciliation_pending' with durable usage metadata."""
+        _require_nonblank(reservation_id, "reservation_id")
+        _require_nonblank(collection_id, "collection_id")
+        now_iso = _utc_now()
+        payload_json = payload.model_dump_json()
+
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    """
+                    SELECT operation, model, reserved_tokens, reserved_cost_usd,
+                           status, expires_at, pending_payload_json
+                    FROM api_usage_reservations
+                    WHERE reservation_id = ? AND collection_id = ?
+                    """,
+                    (reservation_id, collection_id),
+                ).fetchone()
+                if row is None:
+                    raise ValueError(
+                        f"Unknown reservation {reservation_id!r} for collection {collection_id!r}"
+                    )
+
+                op, mod, res_tokens, res_cost, status, expires_at, existing_payload_json = row
+                if status == "reconciled":
+                    conn.commit()
+                    return BudgetReservation(
+                        reservation_id=reservation_id,
+                        collection_id=collection_id,
+                        operation=op,
+                        model=mod,
+                        reserved_tokens=int(res_tokens),
+                        reserved_cost_usd=float(res_cost),
+                        status="reconciled",
+                        expires_at=expires_at,
+                    )
+                if status == "released":
+                    raise ValueError(f"Cannot mark released reservation {reservation_id!r} as pending")
+                if status == "reconciliation_pending":
+                    existing_payload = (
+                        PendingReconciliationPayload.model_validate_json(existing_payload_json)
+                        if existing_payload_json is not None
+                        else None
+                    )
+                    conn.commit()
+                    return BudgetReservation(
+                        reservation_id=reservation_id,
+                        collection_id=collection_id,
+                        operation=op,
+                        model=mod,
+                        reserved_tokens=int(res_tokens),
+                        reserved_cost_usd=float(res_cost),
+                        status="reconciliation_pending",
+                        expires_at=expires_at,
+                        pending_payload=existing_payload,
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE api_usage_reservations
+                    SET status = 'reconciliation_pending',
+                        pending_payload_json = ?,
+                        updated_at = ?
+                    WHERE reservation_id = ? AND collection_id = ?
+                    """,
+                    (payload_json, now_iso, reservation_id, collection_id),
+                )
+                conn.commit()
+                return BudgetReservation(
+                    reservation_id=reservation_id,
+                    collection_id=collection_id,
+                    operation=op,
+                    model=mod,
+                    reserved_tokens=int(res_tokens),
+                    reserved_cost_usd=float(res_cost),
+                    status="reconciliation_pending",
+                    expires_at=expires_at,
+                    pending_payload=payload,
+                )
+            except Exception:
+                conn.rollback()
+                raise
+
     def reconcile_reservation(
         self,
         reservation_id: str,
@@ -1403,7 +1729,9 @@ class IntelligenceStore:
                     """
                     UPDATE api_usage_reservations
                     SET status = 'reconciled', updated_at = ?
-                    WHERE reservation_id = ? AND collection_id = ? AND status IN ('active', 'expired')
+                    WHERE reservation_id = ?
+                      AND collection_id = ?
+                      AND status IN ('active', 'expired', 'reconciliation_pending')
                     """,
                     (now_iso, reservation_id, collection_id),
                 )
@@ -1417,14 +1745,22 @@ class IntelligenceStore:
                         return None
                     raise ValueError(f"Unknown or released reservation {reservation_id!r}")
 
+                existing_log = conn.execute(
+                    "SELECT id FROM api_usage_log WHERE collection_id = ? AND reservation_id = ?",
+                    (collection_id, reservation_id),
+                ).fetchone()
+                if existing_log is not None:
+                    conn.commit()
+                    return None
+
                 cursor = conn.execute(
                     """
                     INSERT INTO api_usage_log (
                         collection_id, operation, model,
                         prompt_tokens, completion_tokens, estimated_cost_usd,
-                        usage_known, cost_known, created_at
+                        usage_known, cost_known, reservation_id, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         collection_id,
@@ -1435,12 +1771,104 @@ class IntelligenceStore:
                         estimated_cost_usd if (usage_known and cost_known) else None,
                         int(usage_known),
                         int(usage_known and cost_known),
+                        reservation_id,
                         now_iso,
                     ),
                 )
                 row_id = int(cursor.lastrowid)
                 conn.commit()
                 return row_id
+            except Exception:
+                conn.rollback()
+                raise
+
+    def retry_pending_reconciliation(
+        self,
+        collection_id: str,
+        *,
+        reservation_id: str | None = None,
+    ) -> int:
+        """Idempotently reconcile 'reconciliation_pending' reservations that have stored payloads."""
+        _require_nonblank(collection_id, "collection_id")
+        if reservation_id is not None:
+            _require_nonblank(reservation_id, "reservation_id")
+
+        now_iso = _utc_now()
+        recovered = 0
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if reservation_id is not None:
+                    rows = conn.execute(
+                        """
+                        SELECT reservation_id, pending_payload_json
+                        FROM api_usage_reservations
+                        WHERE collection_id = ? AND reservation_id = ? AND status = 'reconciliation_pending'
+                        """,
+                        (collection_id, reservation_id),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT reservation_id, pending_payload_json
+                        FROM api_usage_reservations
+                        WHERE collection_id = ? AND status = 'reconciliation_pending'
+                        ORDER BY created_at, reservation_id
+                        """,
+                        (collection_id,),
+                    ).fetchall()
+
+                for res_id, payload_json in rows:
+                    if payload_json is None:
+                        logger.warning(
+                            "Pending reservation %s in collection %r lacks a payload; leaving unresolved.",
+                            res_id,
+                            collection_id,
+                        )
+                        continue
+                    payload = PendingReconciliationPayload.model_validate_json(payload_json)
+                    cur = conn.execute(
+                        """
+                        UPDATE api_usage_reservations
+                        SET status = 'reconciled', updated_at = ?
+                        WHERE reservation_id = ? AND collection_id = ? AND status = 'reconciliation_pending'
+                        """,
+                        (now_iso, res_id, collection_id),
+                    )
+                    if cur.rowcount == 0:
+                        continue
+                    existing_log = conn.execute(
+                        "SELECT 1 FROM api_usage_log WHERE collection_id = ? AND reservation_id = ?",
+                        (collection_id, res_id),
+                    ).fetchone()
+                    if existing_log is None:
+                        conn.execute(
+                            """
+                            INSERT INTO api_usage_log (
+                                collection_id, operation, model,
+                                prompt_tokens, completion_tokens, estimated_cost_usd,
+                                usage_known, cost_known, reservation_id, created_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                collection_id,
+                                payload.operation,
+                                payload.model,
+                                payload.prompt_tokens if payload.usage_known else None,
+                                payload.completion_tokens if payload.usage_known else None,
+                                payload.estimated_cost_usd
+                                if (payload.usage_known and payload.cost_known)
+                                else None,
+                                int(payload.usage_known),
+                                int(payload.usage_known and payload.cost_known),
+                                res_id,
+                                payload.recorded_at,
+                            ),
+                        )
+                    recovered += 1
+                conn.commit()
+                return recovered
             except Exception:
                 conn.rollback()
                 raise

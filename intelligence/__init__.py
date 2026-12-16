@@ -4,6 +4,7 @@ from intelligence.config import IntelligenceConfig
 from intelligence.llm_client import (
     ChatGenerationResult,
     ModelPricing,
+    OpenAIAccountingError,
     OpenAIAuthenticationError,
     OpenAIBudgetExceededError,
     OpenAIClient,
@@ -38,6 +39,7 @@ from intelligence.store import (
     BudgetReservation,
     CollectionUsageTotals,
     IntelligenceStore,
+    PendingReconciliationPayload,
     list_collections,
 )
 
@@ -58,7 +60,9 @@ __all__ = [
     "IndexableUnit",
     "IntelligenceConfig",
     "IntelligenceStore",
+    "PendingReconciliationPayload",
     "ModelPricing",
+    "OpenAIAccountingError",
     "OpenAIAuthenticationError",
     "OpenAIBudgetExceededError",
     "OpenAIClient",
