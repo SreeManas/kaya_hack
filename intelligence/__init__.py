@@ -40,6 +40,9 @@ from intelligence.store import (
     CollectionUsageTotals,
     IntelligenceStore,
     PendingReconciliationPayload,
+    ReservationResolutionAuditEntry,
+    UnresolvedReservationSummary,
+    UnresolvedReservationsReport,
     list_collections,
 )
 
@@ -61,6 +64,9 @@ __all__ = [
     "IntelligenceConfig",
     "IntelligenceStore",
     "PendingReconciliationPayload",
+    "ReservationResolutionAuditEntry",
+    "UnresolvedReservationSummary",
+    "UnresolvedReservationsReport",
     "ModelPricing",
     "OpenAIAccountingError",
     "OpenAIAuthenticationError",

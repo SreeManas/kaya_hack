@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -589,8 +590,9 @@ def test_concurrent_budget_reservations_across_multiple_clients(tmp_path):
             client_a.generate(system_prompt="sys", user_prompt="a", collection_id="col_shared", max_output_tokens=600)
         )
         await entered.wait()
-        # Active reservation of 600 exists while task_a is in flight.
-        assert len(store.get_active_reservations("col_shared")) == 1
+        # provider_started reservation of 600 exists while task_a is in flight (no longer active).
+        assert store.get_active_reservations("col_shared") == ()
+        assert len(store.get_provider_started_reservations("col_shared")) == 1
 
         # Second client sharing the same store cannot reserve another 600 tokens.
         with pytest.raises(OpenAIBudgetExceededError, match="insufficient remaining token budget"):
@@ -663,15 +665,18 @@ def test_reservation_released_on_auth_failure_retry_exhaustion_and_cancellation(
             c_cancel.generate(system_prompt="sys", user_prompt="u", collection_id="col_rel", max_output_tokens=800)
         )
         await started.wait()
-        assert len(store.get_active_reservations("col_rel")) == 1
+        assert store.get_active_reservations("col_rel") == ()
+        assert len(store.get_provider_started_reservations("col_rel")) == 1
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert store.get_active_reservations("col_rel") == ()
+        assert store.get_provider_started_reservations("col_rel") == ()
         pending = store.get_pending_reservations("col_rel")
         assert len(pending) == 1
         assert pending[0].pending_payload is not None
         assert pending[0].pending_payload.usage_known is False
+        assert pending[0].pending_payload.outcome_kind == "cancelled_in_flight"
 
     asyncio.run(_run_cancel_in_flight())
 
@@ -696,16 +701,19 @@ def test_reservation_released_on_auth_failure_retry_exhaustion_and_cancellation(
             c_wait.generate(system_prompt="sys", user_prompt="second", collection_id="col_sem_cancel", max_output_tokens=200)
         )
         await asyncio.sleep(0)
-        assert len(store.get_active_reservations("col_sem_cancel")) == 2
+        assert len(store.get_provider_started_reservations("col_sem_cancel")) == 1
+        assert len(store.get_active_reservations("col_sem_cancel")) == 1
         t_second.cancel()
         with pytest.raises(asyncio.CancelledError):
             await t_second
         # Second reservation released safely because provider call never started
-        assert len(store.get_active_reservations("col_sem_cancel")) == 1
+        assert store.get_active_reservations("col_sem_cancel") == ()
+        assert len(store.get_provider_started_reservations("col_sem_cancel")) == 1
         assert store.get_pending_reservations("col_sem_cancel") == ()
         release_first.set()
         await t_first
         assert store.get_active_reservations("col_sem_cancel") == ()
+        assert store.get_provider_started_reservations("col_sem_cancel") == ()
 
     asyncio.run(_run_cancel_waiting())
 
@@ -858,13 +866,278 @@ def test_double_accounting_failure_raises_without_releasing_reservation(tmp_path
                 )
             )
 
+    assert exc_info.value.result is not None
     assert exc_info.value.result.text == "Model answer"
     assert exc_info.value.result.total_tokens == 200
+    assert exc_info.value.result.accounting_status == "provider_started"
+    assert exc_info.value.reservation.status == "provider_started"
     assert "sk-test-secret" not in str(exc_info.value)
     assert "sk-test-secret" not in caplog.text
     assert "[REDACTED]" in caplog.text
 
-    # Reservation must NOT be released; remains active to protect remaining budget
-    active = store.get_active_reservations("col_double_fail")
-    assert len(active) == 1
-    assert active[0].reservation_id == exc_info.value.reservation.reservation_id
+    # Reservation must NOT be released or left expirable as active; stays durable in provider_started
+    assert store.get_active_reservations("col_double_fail") == ()
+    started = store.get_provider_started_reservations("col_double_fail")
+    assert len(started) == 1
+    assert started[0].reservation_id == exc_info.value.reservation.reservation_id
+    assert store.expire_stale_reservations("col_double_fail", now=datetime.now(timezone.utc) + timedelta(days=30)) == 0
+    assert len(store.get_provider_started_reservations("col_double_fail")) == 1
+
+
+def test_b142_provider_started_persistence_failure_prevents_sdk_call(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=500, max_retries=2)
+    store = IntelligenceStore(cfg)
+
+    called = 0
+
+    def create_handler(kw):
+        nonlocal called
+        called += 1
+        return _fake_completion()
+
+    store.mark_reservation_provider_started = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("sqlite locked"))  # type: ignore[method-assign]
+    client = OpenAIClient(cfg, store=store, client=_FakeAsyncOpenAI(create_handler=create_handler))
+
+    with pytest.raises(OpenAIAccountingError, match="provider call was not invoked") as exc_info:
+        asyncio.run(
+            client.generate(
+                system_prompt="sys",
+                user_prompt="u",
+                collection_id="col_fail_closed",
+                max_output_tokens=200,
+            )
+        )
+
+    assert called == 0
+    assert exc_info.value.result is None
+    assert store.get_active_reservations("col_fail_closed") == ()
+    assert store.get_provider_started_reservations("col_fail_closed") == ()
+
+
+def test_b142_in_flight_cancel_when_pending_persistence_fails_preserves_provider_started(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=500)
+    store = IntelligenceStore(cfg)
+    store.mark_reservation_pending = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("disk io error"))  # type: ignore[method-assign]
+
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hang_handler(kw):
+        started.set()
+        await never.wait()
+        return _fake_completion()
+
+    client = OpenAIClient(cfg, store=store, client=_FakeAsyncOpenAI(create_handler=hang_handler))
+
+    async def _run():
+        task = asyncio.create_task(
+            client.generate(
+                system_prompt="sys",
+                user_prompt="u",
+                collection_id="col_cancel_double_fail",
+                max_output_tokens=300,
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run())
+    assert store.get_active_reservations("col_cancel_double_fail") == ()
+    assert len(store.get_provider_started_reservations("col_cancel_double_fail")) == 1
+    assert (
+        store.expire_stale_reservations(
+            "col_cancel_double_fail",
+            now=datetime.now(timezone.utc) + timedelta(days=30),
+        )
+        == 0
+    )
+    assert len(store.get_provider_started_reservations("col_cancel_double_fail")) == 1
+
+
+def test_b142_parsing_failures_preserve_accounting_and_original_error(tmp_path):
+    cfg = _make_config(tmp_path, max_tokens=1000)
+    store = IntelligenceStore(cfg)
+
+    # 1) Local malformed JSON parsing failure reconciles actual usage from completion
+    sdk_bad_json = _FakeAsyncOpenAI(
+        create_handler=lambda kw: _fake_completion(
+            content="{not valid json",
+            prompt_tokens=120,
+            completion_tokens=30,
+        )
+    )
+    client = OpenAIClient(cfg, store=store, client=sdk_bad_json)
+    with pytest.raises(OpenAIStructuredOutputError, match="Malformed JSON"):
+        asyncio.run(
+            client.generate(
+                system_prompt="sys",
+                user_prompt="u",
+                json_object=True,
+                collection_id="col_parse_fail",
+                max_output_tokens=200,
+            )
+        )
+    assert store.get_active_reservations("col_parse_fail") == ()
+    assert store.get_provider_started_reservations("col_parse_fail") == ()
+    totals = store.get_api_usage_totals("col_parse_fail")
+    assert totals.request_count == 1
+    assert totals.total_tokens == 150
+
+    # 2) SDK LengthFinishReasonError on parse() marks unknown usage if completion lacks usage (never released)
+    completion_no_usage = SimpleNamespace(choices=[], model="gpt-4o-mini", usage=None)
+    sdk_length_err = _FakeAsyncOpenAI(
+        parse_handler=lambda kw: (_ for _ in ()).throw(
+            openai.LengthFinishReasonError(completion=completion_no_usage)  # type: ignore[arg-type]
+        )
+    )
+    client_len = OpenAIClient(cfg, store=store, client=sdk_length_err)
+    with pytest.raises(OpenAIStructuredOutputError, match="LengthFinishReasonError"):
+        asyncio.run(
+            client_len.generate(
+                system_prompt="sys",
+                user_prompt="u",
+                response_schema=_FactExtractPayload,
+                collection_id="col_parse_len",
+                max_output_tokens=200,
+            )
+        )
+    assert store.get_active_reservations("col_parse_len") == ()
+    assert store.get_api_usage_totals("col_parse_len").unknown_usage_count == 1
+
+    # 3) Local parsing failure + reconcile failure falls back to reconciliation_pending
+    store_fallback = IntelligenceStore(cfg)
+    store_fallback.reconcile_reservation = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("sqlite busy"))  # type: ignore[method-assign]
+    sdk_bad_schema = _FakeAsyncOpenAI(
+        parse_handler=lambda kw: _fake_completion(
+            content='{"wrong": 1}',
+            prompt_tokens=90,
+            completion_tokens=10,
+        )
+    )
+    client_fb = OpenAIClient(cfg, store=store_fallback, client=sdk_bad_schema)
+    with pytest.raises(OpenAIStructuredOutputError):
+        asyncio.run(
+            client_fb.generate(
+                system_prompt="sys",
+                user_prompt="u",
+                response_schema=_FactExtractPayload,
+                collection_id="col_parse_fb",
+                max_output_tokens=200,
+            )
+        )
+    assert store_fallback.get_active_reservations("col_parse_fb") == ()
+    fb_pending = store_fallback.get_pending_reservations("col_parse_fb")
+    assert len(fb_pending) == 1
+    assert fb_pending[0].pending_payload is not None
+    assert fb_pending[0].pending_payload.total_tokens == 100
+    assert fb_pending[0].pending_payload.outcome_kind == "completed"
+
+
+def test_b142_uncertain_timeout_and_retry_preserves_earlier_uncertain_attempt(tmp_path):
+    cfg = _make_config(
+        tmp_path,
+        max_tokens=1000,
+        max_cost_usd=0.01,
+        max_retries=1,
+        base_backoff=0.01,
+        max_backoff=0.05,
+    )
+    store = IntelligenceStore(cfg)
+    pricing = {"gpt-4o-mini": ModelPricing(input_cost_per_1m_tokens=1.0, output_cost_per_1m_tokens=2.0)}
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    attempts = 0
+
+    def flaky_handler(kw):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise openai.APITimeoutError(request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+        return _fake_completion(content="Recovered answer", model="gpt-4o-mini", prompt_tokens=100, completion_tokens=50)
+
+    client = OpenAIClient(
+        cfg,
+        store=store,
+        pricing=pricing,
+        client=_FakeAsyncOpenAI(create_handler=flaky_handler),
+        sleep_fn=no_sleep,
+    )
+
+    async def _run_retry():
+        result = await client.generate(
+            system_prompt="sys",
+            user_prompt="u",
+            collection_id="col_retry_uncertain",
+            operation="qa",
+            max_output_tokens=400,
+        )
+        assert attempts == 2
+        assert result.text == "Recovered answer"
+        assert result.total_tokens == 150
+        assert result.accounting_status == "reconciled"
+
+        # Attempt 1 uncertain timeout MUST remain durable as reconciliation_pending (NOT released/erased!)
+        assert store.get_active_reservations("col_retry_uncertain") == ()
+        assert store.get_provider_started_reservations("col_retry_uncertain") == ()
+        pending = store.get_pending_reservations("col_retry_uncertain")
+        assert len(pending) == 1
+        assert pending[0].pending_payload is not None
+        assert pending[0].pending_payload.usage_known is False
+        assert pending[0].pending_payload.outcome_kind == "uncertain_transport"
+
+        # Automatic recovery must NOT fabricate zero usage for uncertain attempt
+        assert store.retry_pending_reconciliation("col_retry_uncertain") == 0
+        assert len(store.get_pending_reservations("col_retry_uncertain")) == 1
+
+        # Budget reflects BOTH Attempt 1 reserved (400) + Attempt 2 logged (150) = 550 used (only 450 left)
+        with pytest.raises(OpenAIBudgetExceededError, match="insufficient remaining token budget"):
+            await client.generate(
+                system_prompt="sys",
+                user_prompt="u2",
+                collection_id="col_retry_uncertain",
+                max_output_tokens=500,
+            )
+
+        # Remaining 400 fits cleanly inside remaining 450 without touching earlier uncertain reservation
+        second = await client.generate(
+            system_prompt="sys",
+            user_prompt="u3",
+            collection_id="col_retry_uncertain",
+            max_output_tokens=400,
+        )
+        assert second.accounting_status == "reconciled"
+        assert len(store.get_pending_reservations("col_retry_uncertain")) == 1
+
+    asyncio.run(_run_retry())
+
+    # Also test APIConnectionError exhaustion preserves uncertain reservation for every attempt
+    def conn_fail_handler(kw):
+        raise openai.APIConnectionError(request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
+
+    client_conn = OpenAIClient(
+        cfg,
+        store=store,
+        pricing=pricing,
+        client=_FakeAsyncOpenAI(create_handler=conn_fail_handler),
+        sleep_fn=no_sleep,
+    )
+    with pytest.raises(OpenAIRetryExhaustedError):
+        asyncio.run(
+            client_conn.generate(
+                system_prompt="sys",
+                user_prompt="u3",
+                collection_id="col_conn_fail",
+                max_output_tokens=300,
+            )
+        )
+    # 2 attempts (1 + 1 retry) -> 2 distinct durable uncertain reservations preserved
+    conn_pending = store.get_pending_reservations("col_conn_fail")
+    assert len(conn_pending) == 2
+    assert all(
+        r.pending_payload is not None and r.pending_payload.outcome_kind == "uncertain_transport"
+        for r in conn_pending
+    )

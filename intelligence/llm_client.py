@@ -75,13 +75,13 @@ class OpenAIProviderError(OpenAIClientError):
 
 
 class OpenAIAccountingError(OpenAIClientError):
-    """Critical failure when neither usage reconciliation nor pending persistence succeeded."""
+    """Critical failure in reservation state transition or usage persistence."""
 
     def __init__(
         self,
         message: str,
         *,
-        result: ChatGenerationResult[Any],
+        result: ChatGenerationResult[Any] | None = None,
         reservation: BudgetReservation,
     ) -> None:
         super().__init__(message)
@@ -108,7 +108,12 @@ class ChatGenerationResult(Contract, Generic[TModel]):
     estimated_cost_usd: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     usage_known: bool = True
     cost_known: bool = False
-    accounting_status: Literal["untracked", "reconciled", "reconciliation_pending"] = "untracked"
+    accounting_status: Literal[
+        "untracked",
+        "provider_started",
+        "reconciled",
+        "reconciliation_pending",
+    ] = "untracked"
 
     @model_validator(mode="after")
     def validate_usage_fields(self) -> Self:
@@ -325,6 +330,221 @@ class OpenAIClient:
         except BudgetExceededError as exc:
             raise OpenAIBudgetExceededError(str(exc)) from exc
 
+    def _mark_provider_started_or_fail(
+        self,
+        reservation: BudgetReservation | None,
+    ) -> BudgetReservation | None:
+        if self._store is None or reservation is None:
+            return reservation
+        try:
+            return self._store.mark_reservation_provider_started(
+                reservation.reservation_id,
+                reservation.collection_id,
+            )
+        except Exception as exc:
+            self._release_reservation_safely(reservation)
+            logger.error(
+                "Failed to persist provider_started state for collection=%r operation=%r reservation=%s; "
+                "aborted prior to SDK call: %s",
+                reservation.collection_id,
+                reservation.operation,
+                reservation.reservation_id,
+                _redact(f"{type(exc).__name__}: {exc}", self._secret),
+            )
+            raise OpenAIAccountingError(
+                f"Failed to persist provider_started state for reservation {reservation.reservation_id}; "
+                f"provider call was not invoked.",
+                result=None,
+                reservation=reservation,
+            ) from exc
+
+    def _record_provider_rejected_safely(
+        self,
+        reservation: BudgetReservation | None,
+        *,
+        status_code: int,
+    ) -> None:
+        if self._store is None or reservation is None:
+            return
+        try:
+            self._store.mark_reservation_provider_rejected(
+                reservation.reservation_id,
+                reservation.collection_id,
+                status_code=status_code,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to record 4xx provider rejection (status=%s) for reservation %s: %s",
+                status_code,
+                reservation.reservation_id,
+                _redact(f"{type(exc).__name__}: {exc}", self._secret),
+            )
+
+    def _record_uncertain_outcome(
+        self,
+        reservation: BudgetReservation | None,
+        requested_model: str,
+        *,
+        outcome_kind: Literal["uncertain_transport", "cancelled_in_flight"],
+    ) -> None:
+        if self._store is None or reservation is None:
+            return
+        payload = PendingReconciliationPayload(
+            model=requested_model,
+            operation=reservation.operation,
+            prompt_tokens=None,
+            completion_tokens=None,
+            total_tokens=None,
+            usage_known=False,
+            estimated_cost_usd=None,
+            cost_known=False,
+            outcome_kind=outcome_kind,
+            recorded_at=datetime.now(timezone.utc).isoformat(),
+        )
+        try:
+            self._store.mark_reservation_pending(
+                reservation.reservation_id,
+                reservation.collection_id,
+                payload,
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to mark %s reservation %s pending for collection=%r; "
+                "leaving reservation in provider_started state: %s",
+                outcome_kind,
+                reservation.reservation_id,
+                reservation.collection_id,
+                _redact(f"{type(exc).__name__}: {exc}", self._secret),
+            )
+
+    def _handle_confirmed_4xx_or_uncertain(
+        self,
+        reservation: BudgetReservation | None,
+        exc: Exception,
+        *,
+        requested_model: str,
+    ) -> None:
+        status_code = getattr(exc, "status_code", None)
+        if isinstance(status_code, int) and 400 <= status_code < 500 and status_code != 408:
+            self._record_provider_rejected_safely(reservation, status_code=status_code)
+        else:
+            self._record_uncertain_outcome(
+                reservation,
+                requested_model,
+                outcome_kind="uncertain_transport",
+            )
+
+    def _extract_usage_details(
+        self,
+        completion: Any,
+        *,
+        requested_model: str,
+    ) -> tuple[str, int | None, int | None, int | None, float | None, bool, bool]:
+        model_used_raw = getattr(completion, "model", None)
+        model_used = (
+            model_used_raw.strip()
+            if isinstance(model_used_raw, str) and model_used_raw.strip()
+            else requested_model
+        )
+        usage_obj = getattr(completion, "usage", None)
+        raw_prompt = getattr(usage_obj, "prompt_tokens", None) if usage_obj is not None else None
+        raw_completion = getattr(usage_obj, "completion_tokens", None) if usage_obj is not None else None
+
+        if usage_obj is None or raw_prompt is None or raw_completion is None:
+            return model_used, None, None, None, None, False, False
+
+        prompt_tokens = int(raw_prompt)
+        completion_tokens = int(raw_completion)
+        raw_total = getattr(usage_obj, "total_tokens", None)
+        total_tokens = int(raw_total) if raw_total is not None else prompt_tokens + completion_tokens
+        estimated_cost, cost_known = self._compute_cost(
+            model_used,
+            requested_model,
+            prompt_tokens,
+            completion_tokens,
+        )
+        return (
+            model_used,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            estimated_cost,
+            True,
+            cost_known,
+        )
+
+    def _reconcile_parse_failure_safely(
+        self,
+        reservation: BudgetReservation | None,
+        completion: Any | None,
+        *,
+        requested_model: str,
+    ) -> None:
+        if self._store is None or reservation is None:
+            return
+        if completion is not None:
+            (
+                model_used,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                estimated_cost,
+                usage_known,
+                cost_known,
+            ) = self._extract_usage_details(completion, requested_model=requested_model)
+        else:
+            model_used = requested_model
+            prompt_tokens = None
+            completion_tokens = None
+            total_tokens = None
+            estimated_cost = None
+            usage_known = False
+            cost_known = False
+
+        try:
+            self._store.reconcile_reservation(
+                reservation.reservation_id,
+                reservation.collection_id,
+                reservation.operation,
+                model_used,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                estimated_cost_usd=estimated_cost,
+                usage_known=usage_known,
+                cost_known=cost_known,
+            )
+        except Exception as reconcile_exc:
+            logger.warning(
+                "Failed to reconcile parse-failed completion for reservation %s: %s",
+                reservation.reservation_id,
+                _redact(f"{type(reconcile_exc).__name__}: {reconcile_exc}", self._secret),
+            )
+            payload = PendingReconciliationPayload(
+                model=model_used,
+                operation=reservation.operation,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                usage_known=usage_known,
+                estimated_cost_usd=estimated_cost,
+                cost_known=cost_known,
+                outcome_kind="completed",
+                recorded_at=datetime.now(timezone.utc).isoformat(),
+            )
+            try:
+                self._store.mark_reservation_pending(
+                    reservation.reservation_id,
+                    reservation.collection_id,
+                    payload,
+                )
+            except Exception as pending_exc:
+                logger.error(
+                    "CRITICAL: Failed to persist pending state after parse failure for reservation %s; "
+                    "leaving provider_started intact: %s",
+                    reservation.reservation_id,
+                    _redact(f"{type(pending_exc).__name__}: {pending_exc}", self._secret),
+                )
+
     def _reconcile_reservation_safely(
         self,
         reservation: BudgetReservation | None,
@@ -362,6 +582,7 @@ class OpenAIClient:
                 usage_known=result.usage_known,
                 estimated_cost_usd=result.estimated_cost_usd,
                 cost_known=result.cost_known,
+                outcome_kind="completed",
                 recorded_at=datetime.now(timezone.utc).isoformat(),
             )
             try:
@@ -372,7 +593,7 @@ class OpenAIClient:
                 )
                 return result.model_copy(update={"accounting_status": "reconciliation_pending"})
             except Exception as pending_exc:
-                # Never release a reservation after a completed provider call.
+                # Never release a provider-started reservation after a completed provider call.
                 logger.error(
                     "CRITICAL: Failed both reconciliation and pending-state persistence for "
                     "collection=%r operation=%r reservation=%s model=%r usage_known=%s "
@@ -389,41 +610,9 @@ class OpenAIClient:
                 raise OpenAIAccountingError(
                     f"Provider call succeeded for reservation {reservation.reservation_id}, "
                     f"but both usage reconciliation and pending-state persistence failed.",
-                    result=result,
+                    result=result.model_copy(update={"accounting_status": "provider_started"}),
                     reservation=reservation,
                 ) from pending_exc
-
-    def _mark_pending_unknown_on_cancel(
-        self,
-        reservation: BudgetReservation | None,
-        requested_model: str,
-    ) -> None:
-        if self._store is None or reservation is None:
-            return
-        payload = PendingReconciliationPayload(
-            model=requested_model,
-            operation=reservation.operation,
-            prompt_tokens=None,
-            completion_tokens=None,
-            total_tokens=None,
-            usage_known=False,
-            estimated_cost_usd=None,
-            cost_known=False,
-            recorded_at=datetime.now(timezone.utc).isoformat(),
-        )
-        try:
-            self._store.mark_reservation_pending(
-                reservation.reservation_id,
-                reservation.collection_id,
-                payload,
-            )
-        except Exception as exc:
-            logger.error(
-                "Failed to mark cancelled in-flight reservation %s pending for collection=%r: %s",
-                reservation.reservation_id,
-                reservation.collection_id,
-                _redact(f"{type(exc).__name__}: {exc}", self._secret),
-            )
 
     def _release_reservation_safely(self, reservation: BudgetReservation | None) -> None:
         if self._store is None or reservation is None:
@@ -501,12 +690,6 @@ class OpenAIClient:
             raise OpenAIConfigurationError("response_schema must be a Pydantic BaseModel subclass.")
 
         resolved_model = self._resolve_model(model)
-        reservation = self._reserve_budget(
-            collection_id,
-            operation,
-            resolved_model,
-            max_output_tokens,
-        )
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -526,140 +709,208 @@ class OpenAIClient:
 
         max_attempts = 1 + self._config.llm_max_retries
         completion: Any = None
-        provider_call_in_flight = False
+        winning_reservation: BudgetReservation | None = None
 
-        try:
-            for attempt in range(max_attempts):
-                try:
-                    async with semaphore:
-                        if self._closed:
-                            raise OpenAIConfigurationError("OpenAIClient has been closed.")
-                        provider_call_in_flight = True
-                        if response_schema is not None:
-                            completion = await self._client.chat.completions.parse(
-                                response_format=response_schema,
-                                **kwargs,
-                            )
-                        elif json_object:
-                            completion = await self._client.chat.completions.create(
-                                response_format={"type": "json_object"},
-                                **kwargs,
-                            )
-                        else:
-                            completion = await self._client.chat.completions.create(**kwargs)
-                        provider_call_in_flight = False
-                    break
-                except asyncio.CancelledError:
-                    if provider_call_in_flight:
-                        self._mark_pending_unknown_on_cancel(reservation, resolved_model)
+        for attempt in range(max_attempts):
+            attempt_reservation = self._reserve_budget(
+                collection_id,
+                operation,
+                resolved_model,
+                max_output_tokens,
+            )
+            provider_started = False
+            try:
+                async with semaphore:
+                    if self._closed:
+                        raise OpenAIConfigurationError("OpenAIClient has been closed.")
+                    attempt_reservation = self._mark_provider_started_or_fail(attempt_reservation)
+                    provider_started = True
+                    if response_schema is not None:
+                        completion = await self._client.chat.completions.parse(
+                            response_format=response_schema,
+                            **kwargs,
+                        )
+                    elif json_object:
+                        completion = await self._client.chat.completions.create(
+                            response_format={"type": "json_object"},
+                            **kwargs,
+                        )
                     else:
-                        self._release_reservation_safely(reservation)
-                    raise
-                except OpenAIClientError:
-                    provider_call_in_flight = False
-                    raise
-                except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    raise OpenAIAuthenticationError(f"OpenAI authentication failed: {msg}") from exc
-                except (
-                    openai.LengthFinishReasonError,
-                    openai.ContentFilterFinishReasonError,
-                    openai.APIResponseValidationError,
-                ) as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    raise OpenAIStructuredOutputError(f"Invalid structured output from OpenAI: {msg}") from exc
-                except (
-                    openai.BadRequestError,
-                    openai.NotFoundError,
-                    openai.UnprocessableEntityError,
-                    openai.ConflictError,
-                ) as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    raise OpenAIProviderError(f"Non-retryable OpenAI request error: {msg}") from exc
-                except openai.RateLimitError as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    if attempt + 1 >= max_attempts:
+                        completion = await self._client.chat.completions.create(**kwargs)
+                winning_reservation = attempt_reservation
+                break
+            except asyncio.CancelledError:
+                if provider_started:
+                    self._record_uncertain_outcome(
+                        attempt_reservation,
+                        resolved_model,
+                        outcome_kind="cancelled_in_flight",
+                    )
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                raise
+            except OpenAIClientError as exc:
+                if not provider_started and not isinstance(exc, OpenAIAccountingError):
+                    self._release_reservation_safely(attempt_reservation)
+                elif provider_started:
+                    self._record_uncertain_outcome(
+                        attempt_reservation,
+                        resolved_model,
+                        outcome_kind="uncertain_transport",
+                    )
+                raise
+            except (openai.AuthenticationError, openai.PermissionDeniedError) as exc:
+                if provider_started:
+                    self._handle_confirmed_4xx_or_uncertain(
+                        attempt_reservation,
+                        exc,
+                        requested_model=resolved_model,
+                    )
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                raise OpenAIAuthenticationError(f"OpenAI authentication failed: {msg}") from exc
+            except (
+                openai.LengthFinishReasonError,
+                openai.ContentFilterFinishReasonError,
+                openai.APIResponseValidationError,
+            ) as exc:
+                parse_completion = getattr(exc, "completion", None)
+                self._reconcile_parse_failure_safely(
+                    attempt_reservation,
+                    parse_completion,
+                    requested_model=resolved_model,
+                )
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                raise OpenAIStructuredOutputError(f"Invalid structured output from OpenAI: {msg}") from exc
+            except (
+                openai.BadRequestError,
+                openai.NotFoundError,
+                openai.UnprocessableEntityError,
+                openai.ConflictError,
+            ) as exc:
+                if provider_started:
+                    self._handle_confirmed_4xx_or_uncertain(
+                        attempt_reservation,
+                        exc,
+                        requested_model=resolved_model,
+                    )
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                raise OpenAIProviderError(f"Non-retryable OpenAI request error: {msg}") from exc
+            except openai.RateLimitError as exc:
+                if provider_started:
+                    self._handle_confirmed_4xx_or_uncertain(
+                        attempt_reservation,
+                        exc,
+                        requested_model=resolved_model,
+                    )
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                if attempt + 1 >= max_attempts:
+                    raise OpenAIRateLimitError(
+                        f"OpenAI rate limit exhausted after {max_attempts} attempt(s): {msg}",
+                        attempts=max_attempts,
+                    ) from exc
+                delay = self._compute_delay(attempt, exc)
+                logger.warning(
+                    "OpenAI rate limited (attempt %d/%d); retrying in %.2fs",
+                    attempt + 1,
+                    max_attempts,
+                    delay,
+                )
+                await self._sleep_fn(delay)
+            except (
+                openai.APITimeoutError,
+                openai.APIConnectionError,
+                openai.InternalServerError,
+                TimeoutError,
+            ) as exc:
+                if provider_started:
+                    self._record_uncertain_outcome(
+                        attempt_reservation,
+                        resolved_model,
+                        outcome_kind="uncertain_transport",
+                    )
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                if attempt + 1 >= max_attempts:
+                    raise OpenAIRetryExhaustedError(
+                        f"OpenAI transient failure exhausted after {max_attempts} attempt(s): {msg}",
+                        attempts=max_attempts,
+                    ) from exc
+                delay = self._compute_delay(attempt, exc)
+                logger.warning(
+                    "OpenAI transient error (%s, attempt %d/%d); retrying in %.2fs",
+                    type(exc).__name__,
+                    attempt + 1,
+                    max_attempts,
+                    delay,
+                )
+                await self._sleep_fn(delay)
+            except openai.APIStatusError as exc:
+                status_code = getattr(exc, "status_code", 0) or 0
+                if provider_started:
+                    self._handle_confirmed_4xx_or_uncertain(
+                        attempt_reservation,
+                        exc,
+                        requested_model=resolved_model,
+                    )
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                if status_code not in _RETRYABLE_STATUS_CODES and status_code < 500:
+                    raise OpenAIProviderError(f"OpenAI API error (status {status_code}): {msg}") from exc
+                if attempt + 1 >= max_attempts:
+                    if status_code == 429:
                         raise OpenAIRateLimitError(
                             f"OpenAI rate limit exhausted after {max_attempts} attempt(s): {msg}",
                             attempts=max_attempts,
                         ) from exc
-                    delay = self._compute_delay(attempt, exc)
-                    logger.warning(
-                        "OpenAI rate limited (attempt %d/%d); retrying in %.2fs",
-                        attempt + 1,
-                        max_attempts,
-                        delay,
+                    raise OpenAIRetryExhaustedError(
+                        f"OpenAI status {status_code} exhausted after {max_attempts} attempt(s): {msg}",
+                        attempts=max_attempts,
+                    ) from exc
+                delay = self._compute_delay(attempt, exc)
+                logger.warning(
+                    "OpenAI status %s (attempt %d/%d); retrying in %.2fs",
+                    status_code,
+                    attempt + 1,
+                    max_attempts,
+                    delay,
+                )
+                await self._sleep_fn(delay)
+            except openai.OpenAIError as exc:
+                if provider_started:
+                    self._record_uncertain_outcome(
+                        attempt_reservation,
+                        resolved_model,
+                        outcome_kind="uncertain_transport",
                     )
-                    await self._sleep_fn(delay)
-                except (
-                    openai.APITimeoutError,
-                    openai.APIConnectionError,
-                    openai.InternalServerError,
-                    TimeoutError,
-                ) as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    if attempt + 1 >= max_attempts:
-                        raise OpenAIRetryExhaustedError(
-                            f"OpenAI transient failure exhausted after {max_attempts} attempt(s): {msg}",
-                            attempts=max_attempts,
-                        ) from exc
-                    delay = self._compute_delay(attempt, exc)
-                    logger.warning(
-                        "OpenAI transient error (%s, attempt %d/%d); retrying in %.2fs",
-                        type(exc).__name__,
-                        attempt + 1,
-                        max_attempts,
-                        delay,
-                    )
-                    await self._sleep_fn(delay)
-                except openai.APIStatusError as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    status_code = getattr(exc, "status_code", 0) or 0
-                    if status_code not in _RETRYABLE_STATUS_CODES and status_code < 500:
-                        raise OpenAIProviderError(f"OpenAI API error (status {status_code}): {msg}") from exc
-                    if attempt + 1 >= max_attempts:
-                        if status_code == 429:
-                            raise OpenAIRateLimitError(
-                                f"OpenAI rate limit exhausted after {max_attempts} attempt(s): {msg}",
-                                attempts=max_attempts,
-                            ) from exc
-                        raise OpenAIRetryExhaustedError(
-                            f"OpenAI status {status_code} exhausted after {max_attempts} attempt(s): {msg}",
-                            attempts=max_attempts,
-                        ) from exc
-                    delay = self._compute_delay(attempt, exc)
-                    logger.warning(
-                        "OpenAI status %s (attempt %d/%d); retrying in %.2fs",
-                        status_code,
-                        attempt + 1,
-                        max_attempts,
-                        delay,
-                    )
-                    await self._sleep_fn(delay)
-                except openai.OpenAIError as exc:
-                    provider_call_in_flight = False
-                    msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
-                    raise OpenAIProviderError(f"OpenAI SDK error: {msg}") from exc
+                else:
+                    self._release_reservation_safely(attempt_reservation)
+                msg = _redact(f"{type(exc).__name__}: {exc}", self._secret)
+                raise OpenAIProviderError(f"OpenAI SDK error: {msg}") from exc
 
+        try:
             result = self._parse_completion(
                 completion,
                 requested_model=resolved_model,
                 response_schema=response_schema,
                 json_object=json_object,
             )
-        except asyncio.CancelledError:
-            raise
         except Exception:
-            self._release_reservation_safely(reservation)
+            self._reconcile_parse_failure_safely(
+                winning_reservation,
+                completion,
+                requested_model=resolved_model,
+            )
             raise
 
-        return self._reconcile_reservation_safely(reservation, result)
+        return self._reconcile_reservation_safely(winning_reservation, result)
 
     def _parse_completion(
         self,
@@ -734,41 +985,18 @@ class OpenAIClient:
             if not isinstance(raw_content, str) or not raw_content.strip():
                 raise OpenAIProviderError("Completion returned empty text content.")
 
-        model_used_raw = getattr(completion, "model", None)
-        model_used = (
-            model_used_raw.strip()
-            if isinstance(model_used_raw, str) and model_used_raw.strip()
-            else requested_model
-        )
-
-        usage_obj = getattr(completion, "usage", None)
-        raw_prompt = getattr(usage_obj, "prompt_tokens", None) if usage_obj is not None else None
-        raw_completion = getattr(usage_obj, "completion_tokens", None) if usage_obj is not None else None
-
-        if usage_obj is None or raw_prompt is None or raw_completion is None:
-            logger.warning("OpenAI completion omitted usage metadata; marking usage_known=False.")
-            return ChatGenerationResult(
-                text=raw_content,
-                parsed=parsed_payload,
-                model=model_used,
-                prompt_tokens=None,
-                completion_tokens=None,
-                total_tokens=None,
-                estimated_cost_usd=None,
-                usage_known=False,
-                cost_known=False,
-            )
-
-        prompt_tokens = int(raw_prompt)
-        completion_tokens = int(raw_completion)
-        raw_total = getattr(usage_obj, "total_tokens", None)
-        total_tokens = int(raw_total) if raw_total is not None else prompt_tokens + completion_tokens
-        estimated_cost, cost_known = self._compute_cost(
+        (
             model_used,
-            requested_model,
             prompt_tokens,
             completion_tokens,
-        )
+            total_tokens,
+            estimated_cost,
+            usage_known,
+            cost_known,
+        ) = self._extract_usage_details(completion, requested_model=requested_model)
+
+        if not usage_known:
+            logger.warning("OpenAI completion omitted usage metadata; marking usage_known=False.")
 
         return ChatGenerationResult(
             text=raw_content,
@@ -778,6 +1006,6 @@ class OpenAIClient:
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             estimated_cost_usd=estimated_cost,
-            usage_known=True,
+            usage_known=usage_known,
             cost_known=cost_known,
         )
