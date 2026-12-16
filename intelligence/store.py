@@ -9,7 +9,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import closing
 from datetime import datetime, timezone
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 from pydantic import Field
@@ -303,7 +303,7 @@ class IntelligenceStore:
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                for batch in (first_batch, *batches):
+                for batch in chain((first_batch,), batches):
                     unique_rows: dict[str, VerificationOutcome] = {}
                     for outcome in batch:
                         if outcome.collection_id != collection_id:
@@ -412,7 +412,7 @@ class IntelligenceStore:
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                for batch in (first_batch, *batches):
+                for batch in chain((first_batch,), batches):
                     batch_map: dict[str, FactRecord] = {}
                     for fact in batch:
                         if fact.collection_id != collection_id:
@@ -439,7 +439,6 @@ class IntelligenceStore:
                     }
 
                     to_insert: list[tuple[str, str, str, int, str, str | None]] = []
-                    to_update_hashes: list[tuple[str, str, str]] = []
                     for fid, fact in batch_map.items():
                         page_key = (fact.document_id, fact.page_number)
                         resolved_hash: str | None = None
@@ -449,14 +448,13 @@ class IntelligenceStore:
                             resolved_hash = page_hash_cache.get_hash(*page_key)
 
                         if fid in existing:
-                            existing_fact, existing_hash = existing[fid]
+                            existing_fact, _ = existing[fid]
                             if existing_fact != fact:
                                 raise ValueError(
                                     f"Conflicting existing fact for collection={collection_id!r}, "
                                     f"fact_id={fid!r}"
                                 )
-                            if resolved_hash is not None and existing_hash != resolved_hash:
-                                to_update_hashes.append((resolved_hash, collection_id, fid))
+                            # Preserve the original stored page_hash; never refresh stale facts implicitly.
                             continue
 
                         to_insert.append(
@@ -481,15 +479,118 @@ class IntelligenceStore:
                             """,
                             to_insert,
                         )
-                    if to_update_hashes:
-                        conn.executemany(
-                            """
-                            UPDATE llm_facts
-                            SET page_hash = ?
-                            WHERE collection_id = ? AND fact_id = ?
-                            """,
-                            to_update_hashes,
-                        )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def replace_page_llm_facts(
+        self,
+        collection_id: str,
+        document_id: str,
+        page_number: int,
+        facts: Iterable[FactRecord],
+        *,
+        page_hash: str | None = None,
+        reader: CollectionReader | None = None,
+    ) -> None:
+        """Atomically replace re-extracted LLM facts for one exact page."""
+        _require_nonblank(collection_id, "collection_id")
+        _require_nonblank(document_id, "document_id")
+        if type(page_number) is not int or page_number < 1:
+            raise ValueError("page_number must be an integer >= 1")
+        if reader is not None and reader.collection_id != collection_id:
+            raise ValueError(
+                f"Reader belongs to {reader.collection_id!r}, expected {collection_id!r}"
+            )
+        if page_hash is not None:
+            _require_nonblank(page_hash, "page_hash")
+
+        resolved_hash = page_hash
+        if resolved_hash is None and reader is not None:
+            resolved_hash = _PageHashCache(reader, max_entries=1).get_hash(document_id, page_number)
+
+        batches = _batched(facts, _STREAM_BATCH_SIZE)
+        first_batch = next(batches, None)
+
+        with _WRITER_LOCK, closing(_connect(self._path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                old_ids = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT fact_id FROM llm_facts WHERE collection_id = ? AND document_id = ? AND page_number = ?",
+                        (collection_id, document_id, page_number),
+                    ).fetchall()
+                ]
+                for id_chunk in _batched(old_ids, _STREAM_BATCH_SIZE):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"DELETE FROM fact_verifications WHERE collection_id = ? AND fact_id IN ({placeholders})",
+                        (collection_id, *id_chunk),
+                    )
+                conn.execute(
+                    "DELETE FROM llm_facts WHERE collection_id = ? AND document_id = ? AND page_number = ?",
+                    (collection_id, document_id, page_number),
+                )
+
+                if first_batch:
+                    for batch in chain((first_batch,), batches):
+                        batch_map: dict[str, FactRecord] = {}
+                        for fact in batch:
+                            if (fact.collection_id, fact.document_id, fact.page_number) != (
+                                collection_id,
+                                document_id,
+                                page_number,
+                            ):
+                                raise ValueError(
+                                    f"Fact {fact.fact_id} citation {(fact.collection_id, fact.document_id, fact.page_number)} "
+                                    f"does not match {(collection_id, document_id, page_number)}"
+                                )
+                            prev = batch_map.get(fact.fact_id)
+                            if prev is not None and prev != fact:
+                                raise ValueError(
+                                    f"Conflicting duplicate fact_id {fact.fact_id!r} in replacement batch"
+                                )
+                            batch_map[fact.fact_id] = fact
+
+                        placeholders = ",".join("?" for _ in batch_map)
+                        existing_rows = conn.execute(
+                            f"SELECT fact_id, payload_json FROM llm_facts "
+                            f"WHERE collection_id = ? AND fact_id IN ({placeholders})",
+                            (collection_id, *batch_map.keys()),
+                        ).fetchall()
+                        for fid, payload_json in existing_rows:
+                            if FactRecord.model_validate_json(payload_json) != batch_map[fid]:
+                                raise ValueError(
+                                    f"Conflicting existing fact for collection={collection_id!r}, "
+                                    f"fact_id={fid!r}"
+                                )
+
+                        existing_ids = {fid for fid, _ in existing_rows}
+                        to_insert = [
+                            (
+                                fact.collection_id,
+                                fact.fact_id,
+                                fact.document_id,
+                                fact.page_number,
+                                fact.model_dump_json(),
+                                resolved_hash,
+                            )
+                            for fid, fact in batch_map.items()
+                            if fid not in existing_ids
+                        ]
+                        if to_insert:
+                            conn.executemany(
+                                """
+                                INSERT INTO llm_facts (
+                                    collection_id, fact_id, document_id, page_number,
+                                    payload_json, page_hash
+                                )
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                to_insert,
+                            )
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -836,7 +937,7 @@ class IntelligenceStore:
         with _WRITER_LOCK, closing(_connect(self._path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                for batch in (first_batch, *batches):
+                for batch in chain((first_batch,), batches):
                     conn.executemany(
                         """
                         INSERT INTO api_usage_log (

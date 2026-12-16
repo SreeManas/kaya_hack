@@ -776,3 +776,187 @@ def test_original_ledis_database_remains_untouched(store_env):
     after_sha = hashlib.sha256(core_cfg.database_path.read_bytes()).hexdigest()
     assert after_sha == before_sha
     assert list(reader.iter_facts())[0].verification_status == "unverified"
+
+
+def test_lazy_batch_iteration_does_not_consume_generator_eagerly(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_lazy", "d1", 1)])
+    page_text = "Lazy batch text"
+    repo.replace_page_bundle(PageBundle(page=_page("col_lazy", "d1", 1, page_text)))
+    reader = SqliteCollectionReader("col_lazy", config=core_cfg)
+    page_hash = compute_page_hash(page_text)
+
+    # 1) save_verifications: batch 1 fails at item 5 -> later batches must not be pulled.
+    ver_yielded = 0
+
+    def ver_gen():
+        nonlocal ver_yielded
+        for i in range(600):
+            ver_yielded += 1
+            if i == 5:
+                yield _outcome("wrong_col", "d1", 1, f"f_{i}", page_hash=page_hash)
+            else:
+                yield _outcome("col_lazy", "d1", 1, f"f_{i}", page_hash=page_hash)
+
+    with pytest.raises(ValueError, match="belongs to"):
+        store.save_verifications("col_lazy", ver_gen())
+    assert ver_yielded == 256
+    assert store.get_verifications("col_lazy") == {}
+
+    # 2) save_llm_facts: batch 1 fails at item 10 -> batch 2+ must not be pulled.
+    fact_yielded = 0
+
+    def fact_gen():
+        nonlocal fact_yielded
+        for i in range(600):
+            fact_yielded += 1
+            if i == 10:
+                yield _fact("wrong_col", "d1", 1, f"llm_{i}", extraction_method="llm")
+            else:
+                yield _fact("col_lazy", "d1", 1, f"llm_{i}", extraction_method="llm")
+
+    with pytest.raises(ValueError, match="belongs to"):
+        store.save_llm_facts("col_lazy", fact_gen(), reader=reader)
+    assert fact_yielded == 256
+    assert list(store.iter_llm_facts("col_lazy")) == []
+
+    # 3) save_api_usage: batch 2 fails at item 260 -> batch 3 must not be pulled and batch 1 rolls back.
+    usage_yielded = 0
+
+    def usage_gen():
+        nonlocal usage_yielded
+        for i in range(600):
+            usage_yielded += 1
+            if i == 260:
+                raise RuntimeError("stop in batch 2")
+            yield ApiUsageEntry(
+                collection_id="col_lazy",
+                operation="embeddings",
+                model="text-embedding-3-small",
+                prompt_tokens=10,
+                completion_tokens=0,
+                estimated_cost_usd=0.0001,
+            )
+
+    with pytest.raises(RuntimeError, match="stop in batch 2"):
+        store.save_api_usage(usage_gen())
+    assert usage_yielded == 261
+    assert store.get_api_usage_totals("col_lazy").request_count == 0
+
+
+def test_multi_batch_writes_and_later_batch_rollback(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_multi", "d1", 1)])
+    page_text = "Multi batch page"
+    repo.replace_page_bundle(PageBundle(page=_page("col_multi", "d1", 1, page_text)))
+    reader = SqliteCollectionReader("col_multi", config=core_cfg)
+    page_hash = compute_page_hash(page_text)
+
+    # Persist >256 verifications, >256 LLM facts, and >256 usage entries via generators.
+    store.save_verifications(
+        "col_multi",
+        (_outcome("col_multi", "d1", 1, f"llm_{i:04d}", status="verified", page_hash=page_hash) for i in range(320)),
+    )
+    store.save_llm_facts(
+        "col_multi",
+        (_fact("col_multi", "d1", 1, f"llm_{i:04d}", raw_value=str(i), extraction_method="llm") for i in range(320)),
+        reader=reader,
+    )
+    store.save_api_usage(
+        ApiUsageEntry(
+            collection_id="col_multi",
+            operation="embeddings",
+            model="text-embedding-3-small",
+            prompt_tokens=5,
+            completion_tokens=0,
+            estimated_cost_usd=0.0001,
+        )
+        for _ in range(320)
+    )
+
+    merged = list(store.iter_merged_facts(reader))
+    assert len(merged) == 320
+    assert all(f.verification_status == "verified" for f in merged)
+    assert store.get_api_usage_totals("col_multi").request_count == 320
+
+    # Later batch failure rolls back all earlier batches in save_verifications too.
+    def failing_ver_batches():
+        for i in range(260):
+            yield _outcome("col_multi", "d1", 1, f"new_v_{i}", status="rejected", page_hash=page_hash)
+        yield _outcome("other_col", "d1", 1, "bad_v", status="verified", page_hash=page_hash)
+
+    with pytest.raises(ValueError, match="belongs to"):
+        store.save_verifications("col_multi", failing_ver_batches())
+    assert len(store.get_verifications("col_multi")) == 320
+    assert "new_v_0" not in store.get_verifications("col_multi")
+
+
+def test_resaving_identical_llm_fact_does_not_refresh_stale_hash(store_env):
+    core_cfg, _, repo, store = store_env
+    repo.upsert_documents([_doc("col_norefresh", "d1", 1)])
+    orig_text = "Original revenue INR 100 crore"
+    updated_text = "Updated revenue INR 250 crore"
+    hash_orig = compute_page_hash(orig_text)
+    hash_updated = compute_page_hash(updated_text)
+    assert hash_orig != hash_updated
+
+    repo.replace_page_bundle(PageBundle(page=_page("col_norefresh", "d1", 1, orig_text)))
+    reader = SqliteCollectionReader("col_norefresh", config=core_cfg)
+    llm_fact = _fact(
+        "col_norefresh",
+        "d1",
+        1,
+        "llm_rev",
+        raw_value="INR 100 crore",
+        normalized_value="1000000000",
+        evidence_text=orig_text,
+        extraction_method="llm",
+    )
+
+    store.save_llm_facts("col_norefresh", [llm_fact], reader=reader)
+    store.save_verifications(
+        "col_norefresh",
+        [_outcome("col_norefresh", "d1", 1, "llm_rev", status="verified", page_hash=hash_orig)],
+    )
+
+    # Re-saving identical fact when page is unchanged preserves original valid hash and verification.
+    store.save_llm_facts("col_norefresh", [llm_fact], reader=reader)
+    assert [f.fact_id for f in store.iter_merged_facts(reader)] == ["llm_rev"]
+
+    # Source page changes -> fact becomes stale.
+    repo.replace_page_bundle(PageBundle(page=_page("col_norefresh", "d1", 1, updated_text)))
+
+    # Attempting to save the identical old FactRecord with the new reader or new page_hashes
+    # MUST NOT overwrite the original stored page_hash.
+    store.save_llm_facts("col_norefresh", [llm_fact], reader=reader)
+    store.save_llm_facts("col_norefresh", [llm_fact], page_hashes={("d1", 1): hash_updated})
+
+    with closing(_connect(store.database_path)) as conn:
+        stored_hash = conn.execute(
+            "SELECT page_hash FROM llm_facts WHERE collection_id = ? AND fact_id = ?",
+            ("col_norefresh", "llm_rev"),
+        ).fetchone()[0]
+    assert stored_hash == hash_orig
+
+    # Stale fact remains excluded from iter_merged_facts and reported by find_stale_facts.
+    assert list(store.iter_merged_facts(reader)) == []
+    stale = store.find_stale_facts(reader)
+    assert stale.stale_llm_fact_ids == ("llm_rev",)
+    assert stale.stale_verification_fact_ids == ("llm_rev",)
+
+    # Explicit re-extraction replacement updates the page's LLM facts safely with the new hash.
+    reextracted = _fact(
+        "col_norefresh",
+        "d1",
+        1,
+        "llm_rev_v2",
+        raw_value="INR 250 crore",
+        normalized_value="2500000000",
+        evidence_text=updated_text,
+        extraction_method="llm",
+    )
+    store.replace_page_llm_facts("col_norefresh", "d1", 1, [reextracted], reader=reader)
+    merged_after_replace = list(store.iter_merged_facts(reader))
+    assert merged_after_replace == [reextracted]
+    assert merged_after_replace[0].verification_status == "unverified"
+    assert not store.find_stale_facts(reader).has_stale_artifacts
