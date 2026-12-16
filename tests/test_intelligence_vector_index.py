@@ -28,10 +28,12 @@ from intelligence.vector_index import (
     VECTOR_INDEX_FORMAT_VERSION,
     ActiveGenerationPointer,
     CorruptVectorIndexError,
+    StaleVectorIndexWriteError,
     VectorChunkMetadata,
     VectorCollectionIndex,
     VectorIndexCompatibilityError,
     VectorIndexConflictError,
+    VectorIndexError,
     VectorIndexManifest,
     VectorIndexNotFoundError,
     build_or_load_vector_index,
@@ -984,17 +986,24 @@ def _mp_write_generation_worker(
     barrier.wait(timeout=15)
     gens: list[str] = []
     for step in range(iterations):
-        idx = VectorCollectionIndex.create_empty(cfg, col_id)
-        chunks = [
-            _chunk(col_id, f"doc_{worker_tag}", step + 1, f"chk_{worker_tag}_{step}", 0, f"Revenue {worker_tag} step {step}"),
-            _chunk(col_id, f"doc_{worker_tag}", step + 1, f"chk_{worker_tag}_{step}_b", 1, f"Debt covenant {worker_tag} {step}"),
-        ]
-        vecs = np.vstack([_deterministic_vec(c.text) for c in chunks])
-        idx.add_embeddings(chunks, vecs)
-        idx.save()
-        assert idx.active_generation is not None
-        gens.append(idx.active_generation)
-        idx.close()
+        committed = False
+        while not committed:
+            idx = VectorCollectionIndex.load(cfg, col_id)
+            chunks = [
+                _chunk(col_id, f"doc_{worker_tag}", step + 1, f"chk_{worker_tag}_{step}", 0, f"Revenue {worker_tag} step {step}"),
+                _chunk(col_id, f"doc_{worker_tag}", step + 1, f"chk_{worker_tag}_{step}_b", 1, f"Debt covenant {worker_tag} {step}"),
+            ]
+            vecs = np.vstack([_deterministic_vec(c.text) for c in chunks])
+            idx.add_embeddings(chunks, vecs)
+            try:
+                idx.save()
+                assert idx.active_generation is not None
+                gens.append(idx.active_generation)
+                committed = True
+            except StaleVectorIndexWriteError:
+                pass
+            finally:
+                idx.close()
     out_queue.put((worker_tag, gens))
 
 
@@ -1054,9 +1063,9 @@ def test_b212_cross_process_concurrent_writes_and_monotonic_generations(tmp_path
 
     final = VectorCollectionIndex.load(cfg, col_id)
     assert final.active_generation in all_gens
-    assert final.unit_count == 2
-    hits = final.search(_deterministic_vec("revenue"), top_k=2)
-    assert len(hits) == 2
+    assert final.unit_count == 13  # 1 seed + 6 from w1 + 6 from w2 (zero lost or overwritten chunks!)
+    hits = final.search(_deterministic_vec("revenue"), top_k=5)
+    assert len(hits) == 5
     final.close()
 
 
@@ -1190,3 +1199,146 @@ def test_b212_async_writer_serialization_cleanup_safety_and_lock_release(tmp_pat
         after_cancel.close()
 
     asyncio.run(_cancel_write())
+
+
+def test_b2121_fail_closed_reader_leases_and_stale_write_rejection(tmp_path, monkeypatch):
+    import intelligence.vector_index as vi_mod
+
+    cfg = _make_config(tmp_path, embedding_model="test-embed-4d", embedding_dimensions=4)
+    col_id = "col_b2121"
+
+    # 1) Fresh index (no previous generation) saves normally
+    fresh = VectorCollectionIndex.create_empty(cfg, col_id)
+    c1 = _chunk(col_id, "d1", 1, "chk_1", 0, "Revenue FY2024 100M.")
+    fresh.add_embeddings([c1], np.vstack([_deterministic_vec(c1.text)]))
+    fresh.save()
+    gen1 = fresh.active_generation
+    assert gen1 is not None
+    fresh.close()
+
+    # 2) Reader lease acquisition failure FAILS CLOSED (never returns unprotected index)
+    with monkeypatch.context() as mp:
+        mp.setattr(vi_mod, "_try_lock_shared", lambda fd: False)
+        mp.setattr(vi_mod.time, "sleep", lambda _: None)
+        with pytest.raises(VectorIndexError, match="reader lease"):
+            VectorCollectionIndex.load(cfg, col_id)
+
+    # 3) Failed load after acquiring lease releases the reader lease cleanly
+    released_leases: list[tuple[int, int]] = []
+    orig_release = vi_mod._release_reader_lease
+
+    def spy_release(lease):
+        if lease is not None:
+            released_leases.append(lease)
+        return orig_release(lease)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vi_mod, "_release_reader_lease", spy_release)
+        mp.setattr(
+            vi_mod,
+            "_verify_generation_dir",
+            lambda *a, **kw: (_ for _ in ()).throw(CorruptVectorIndexError("simulated verify boom")),
+        )
+        with pytest.raises(CorruptVectorIndexError, match="simulated verify boom"):
+            VectorCollectionIndex.load(cfg, col_id)
+    assert len(released_leases) == 1
+
+    # 4) Multiple readers stay safe concurrently (POSIX)
+    r1 = VectorCollectionIndex.load(cfg, col_id)
+    r2 = VectorCollectionIndex.load(cfg, col_id)
+    r3 = VectorCollectionIndex.load(cfg, col_id)
+    assert r1.search(_deterministic_vec("revenue"), top_k=1)[0].chunk_id == "chk_1"
+    assert r2.search(_deterministic_vec("revenue"), top_k=1)[0].chunk_id == "chk_1"
+    assert r3.search(_deterministic_vec("revenue"), top_k=1)[0].chunk_id == "chk_1"
+    r1.close()
+    r2.close()
+    r3.close()
+
+    # 5) Simulated Windows slotted reader leases allow multiple protected readers and fail closed when exhausted
+    locked_slots: dict[int, set[int]] = {}  # fd -> set of byte offsets
+    fd_positions: dict[int, int] = {}
+
+    class _FakeMsvcrt:
+        LK_NBLCK = 1
+        LK_LOCK = 2
+        LK_UNLCK = 3
+
+        @staticmethod
+        def locking(fd: int, mode: int, nbytes: int) -> None:
+            pos = fd_positions.get(fd, 0)
+            req_slots = set(range(pos, pos + nbytes))
+            held_elsewhere = set()
+            for other_fd, slots in locked_slots.items():
+                if other_fd != fd:
+                    held_elsewhere.update(slots)
+            if mode in (_FakeMsvcrt.LK_NBLCK, _FakeMsvcrt.LK_LOCK):
+                if req_slots & held_elsewhere:
+                    raise PermissionError("Windows byte range locked")
+                locked_slots.setdefault(fd, set()).update(req_slots)
+            elif mode == _FakeMsvcrt.LK_UNLCK:
+                if fd in locked_slots:
+                    locked_slots[fd].difference_update(req_slots)
+
+    def fake_lseek(fd: int, pos: int, how: int) -> int:
+        fd_positions[fd] = pos
+        return pos
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vi_mod, "fcntl", None)
+        mp.setattr(vi_mod, "msvcrt", _FakeMsvcrt)
+        mp.setattr(vi_mod.os, "lseek", fake_lseek)
+        mp.setattr(vi_mod, "_WINDOWS_READER_SLOTS", 2)
+        mp.setattr(vi_mod.time, "sleep", lambda _: None)
+
+        win_r1 = VectorCollectionIndex.load(cfg, col_id)
+        win_r2 = VectorCollectionIndex.load(cfg, col_id)
+        # Active reader check sees slots held across simulated Windows readers
+        gen_dir = collection_vector_index_dir(cfg, col_id) / "generations" / gen1
+        assert vi_mod._has_active_reader(gen_dir) is True
+        # 3rd concurrent reader when slots exhausted MUST fail closed (never unprotected!)
+        with pytest.raises(VectorIndexError, match="reader lease"):
+            VectorCollectionIndex.load(cfg, col_id)
+        win_r1.close()
+        win_r2.close()
+        assert vi_mod._has_active_reader(gen_dir) is False
+
+    # 6) Two writers starting from same generation: first succeeds, second stale save is rejected!
+    w1 = VectorCollectionIndex.load(cfg, col_id)
+    w2 = VectorCollectionIndex.load(cfg, col_id)
+
+    c2 = _chunk(col_id, "d1", 2, "chk_2", 0, "Covenant ratio 1.8x.")
+    w1.add_embeddings([c2], np.vstack([_deterministic_vec(c2.text)]))
+    w1.save()
+    gen2 = w1.active_generation
+    assert gen2 is not None and gen2 != gen1
+    w1.close()
+
+    c3 = _chunk(col_id, "d1", 3, "chk_3", 0, "Stale writer payload.")
+    w2.add_embeddings([c3], np.vstack([_deterministic_vec(c3.text)]))
+    with pytest.raises(StaleVectorIndexWriteError, match="Stale write rejected"):
+        w2.save()
+    assert isinstance(w2, VectorCollectionIndex)
+    w2.close()
+
+    # Active index still reflects gen2 cleanly (w2 did not overwrite!)
+    current = VectorCollectionIndex.load(cfg, col_id)
+    assert current.active_generation == gen2
+    assert current.unit_count == 2
+    assert current.has_chunk("chk_2") is True
+    assert current.has_chunk("chk_3") is False
+    current.close()
+
+    # 7) Newly created create_empty() index rejects saving over already-committed collection!
+    competing_fresh = VectorCollectionIndex.create_empty(cfg, col_id)
+    competing_fresh.add_embeddings(
+        [_chunk(col_id, "d9", 1, "chk_overwrite", 0, "Accidental overwrite")],
+        np.vstack([_deterministic_vec("Accidental overwrite")]),
+    )
+    with pytest.raises(StaleVectorIndexWriteError, match="already exists"):
+        competing_fresh.save()
+    competing_fresh.close()
+
+    still_intact = VectorCollectionIndex.load(cfg, col_id)
+    assert still_intact.active_generation == gen2
+    assert still_intact.unit_count == 2
+    still_intact.close()

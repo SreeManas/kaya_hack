@@ -10,6 +10,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
@@ -64,6 +65,7 @@ _GENERATIONS_DIRNAME = "generations"
 _GEN_SEQ_PATTERN = re.compile(r"^gen_(\d+)_[0-9a-f]+$")
 _HASH_CHUNK_BYTES = 65_536
 _PAGE_CACHE_CAPACITY = 512
+_WINDOWS_READER_SLOTS = 256
 
 _METADATA_SCHEMA = """
 CREATE TABLE IF NOT EXISTS chunk_metadata (
@@ -116,7 +118,11 @@ class VectorIndexCompatibilityError(VectorIndexError):
 
 
 class VectorIndexConflictError(VectorIndexError):
-    """Conflicting update encountered for an already-indexed permanent chunk_id."""
+    """Conflicting update encountered for an already-indexed permanent chunk_id or generation."""
+
+
+class StaleVectorIndexWriteError(VectorIndexConflictError):
+    """Attempted save from an index instance whose base generation is no longer active."""
 
 
 class VectorChunkMetadata(PageSource):
@@ -365,22 +371,71 @@ async def _async_collection_writer_lock(index_dir: Path) -> AsyncIterator[Path]:
         os.close(fd)
 
 
-def _try_acquire_reader_lease(gen_dir: Path) -> int | None:
+def _try_acquire_reader_lease(gen_dir: Path) -> tuple[int, int]:
+    """Fail-closed acquisition of a shared (POSIX) or slotted (Windows) OS reader lease."""
+    if fcntl is None and msvcrt is None:  # pragma: no cover
+        raise VectorIndexError("OS file locking backend unavailable; cannot safely acquire reader lease.")
+
     lock_path = gen_dir / _READER_LOCK_FILENAME
+    last_exc: Exception | None = None
+    for attempt in range(5):
+        try:
+            fd = _open_lock_fd(lock_path)
+        except OSError as exc:
+            last_exc = exc
+            if attempt < 4:
+                time.sleep(0.002)
+                continue
+            raise VectorIndexError(
+                f"Failed to open reader lease file at {lock_path}: {exc}"
+            ) from exc
+
+        try:
+            if fcntl is not None:
+                if _try_lock_shared(fd):
+                    return (fd, -1)
+            elif msvcrt is not None:  # pragma: no cover - Windows slotted reader leases
+                for slot in range(_WINDOWS_READER_SLOTS):
+                    try:
+                        os.lseek(fd, slot, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        return (fd, slot)
+                    except OSError:
+                        continue
+            os.close(fd)
+        except Exception as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            last_exc = exc
+        if attempt < 4:
+            time.sleep(0.002)
+
+    raise VectorIndexError(
+        f"Failed to acquire reader lease for generation directory {gen_dir}"
+        + (f": {last_exc}" if last_exc is not None else ".")
+    )
+
+
+def _release_reader_lease(lease: tuple[int, int] | None) -> None:
+    if lease is None:
+        return
+    fd, slot = lease
     try:
-        fd = _open_lock_fd(lock_path)
-    except OSError:
-        return None
-    try:
-        if _try_lock_shared(fd):
-            return fd
-    except OSError:
-        pass
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-    return None
+        if fcntl is not None:
+            _unlock_fd(fd)
+        elif msvcrt is not None:  # pragma: no cover - Windows fallback
+            try:
+                os.lseek(fd, slot, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _has_active_reader(gen_dir: Path) -> bool:
@@ -390,24 +445,50 @@ def _has_active_reader(gen_dir: Path) -> bool:
     try:
         fd = _open_lock_fd(lock_path)
     except OSError:
-        return False
-    acquired = False
-    try:
-        acquired = _try_lock_exclusive(fd)
-        return not acquired
-    finally:
-        if acquired:
-            _unlock_fd(fd)
+        return True  # Fail safe: do not delete if lock status cannot be verified
+    if fcntl is not None:
+        acquired = False
         try:
-            os.close(fd)
+            acquired = _try_lock_exclusive(fd)
+            return not acquired
+        finally:
+            if acquired:
+                _unlock_fd(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if msvcrt is not None:  # pragma: no cover - Windows slotted reader probe
+        acquired = False
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, _WINDOWS_READER_SLOTS)
+            acquired = True
+            return False
         except OSError:
-            pass
+            return True
+        finally:
+            if acquired:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, _WINDOWS_READER_SLOTS)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    try:  # pragma: no cover
+        os.close(fd)
+    except OSError:
+        pass
+    return True
 
 
 def _finalize_cleanup(
     conn_holder: list[sqlite3.Connection | None],
     temp_dir: str | None,
-    lease_holder: list[int | None] | None = None,
+    lease_holder: list[tuple[int, int] | None] | None = None,
 ) -> None:
     if conn_holder and conn_holder[0] is not None:
         try:
@@ -416,11 +497,7 @@ def _finalize_cleanup(
             pass
         conn_holder[0] = None
     if lease_holder and lease_holder[0] is not None:
-        _unlock_fd(lease_holder[0])
-        try:
-            os.close(lease_holder[0])
-        except OSError:
-            pass
+        _release_reader_lease(lease_holder[0])
         lease_holder[0] = None
     if temp_dir is not None:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -711,7 +788,8 @@ class VectorCollectionIndex:
         meta_db_path: Path | None = None,
         readonly_committed: bool = False,
         temp_work_dir: str | None = None,
-        reader_lease_fd: int | None = None,
+        reader_lease: tuple[int, int] | None = None,
+        expected_active_generation: str | None = None,
     ) -> None:
         if not isinstance(collection_id, str) or not collection_id.strip():
             raise ValueError("collection_id must be a nonblank string")
@@ -735,12 +813,17 @@ class VectorCollectionIndex:
         )
         self._unit_count = unit_count
         self._active_generation = active_generation
+        self._expected_active_generation = (
+            expected_active_generation
+            if expected_active_generation is not None
+            else active_generation
+        )
         self._generation_seq = generation_seq
         self._meta_db_path = meta_db_path
         self._readonly_committed = readonly_committed
         self._temp_work_dir = temp_work_dir
         self._conn_holder: list[sqlite3.Connection | None] = [meta_conn]
-        self._lease_holder: list[int | None] = [reader_lease_fd]
+        self._lease_holder: list[tuple[int, int] | None] = [reader_lease]
         self._finalizer = weakref.finalize(
             self,
             _finalize_cleanup,
@@ -859,7 +942,7 @@ class VectorCollectionIndex:
         new_temp_dir: str | None,
         *,
         readonly: bool,
-        reader_lease_fd: int | None = None,
+        reader_lease: tuple[int, int] | None = None,
     ) -> None:
         old_conn = self._conn_holder[0]
         old_lease = self._lease_holder[0]
@@ -871,15 +954,11 @@ class VectorCollectionIndex:
             except sqlite3.Error:
                 pass
         if old_lease is not None:
-            _unlock_fd(old_lease)
-            try:
-                os.close(old_lease)
-            except OSError:
-                pass
+            _release_reader_lease(old_lease)
         if old_temp is not None:
             shutil.rmtree(old_temp, ignore_errors=True)
         self._conn_holder = [new_conn]
-        self._lease_holder = [reader_lease_fd]
+        self._lease_holder = [reader_lease]
         self._meta_db_path = new_db_path
         self._temp_work_dir = new_temp_dir
         self._readonly_committed = readonly
@@ -1359,16 +1438,21 @@ class VectorCollectionIndex:
         )
 
         final_meta_path = final_gen_dir / _META_DB_FILENAME
-        ro_conn = _connect_sqlite(final_meta_path, read_only=True)
-        new_lease_fd = _try_acquire_reader_lease(final_gen_dir)
+        new_lease = _try_acquire_reader_lease(final_gen_dir)
+        try:
+            ro_conn = _connect_sqlite(final_meta_path, read_only=True)
+        except Exception:
+            _release_reader_lease(new_lease)
+            raise
         self._replace_working_state(
             ro_conn,
             final_meta_path,
             None,
             readonly=True,
-            reader_lease_fd=new_lease_fd,
+            reader_lease=new_lease,
         )
         self._active_generation = gen_id
+        self._expected_active_generation = gen_id
         self._generation_seq = gen_seq
         self._faiss_index = faiss_index
         self._unit_count = manifest.unit_count
@@ -1392,12 +1476,51 @@ class VectorCollectionIndex:
 
         return self._index_dir
 
+    def _verify_expected_base_generation_locked(self) -> None:
+        """Reject save() if another writer committed since this instance was created or loaded."""
+        active_path = self._index_dir / _ACTIVE_POINTER_FILENAME
+        legacy_manifest_path = self._index_dir / _MANIFEST_FILENAME
+
+        if self._expected_active_generation is None:
+            if active_path.is_file():
+                current = self._read_active_pointer(
+                    self._index_dir,
+                    expected_collection_id=self._collection_id,
+                )
+                raise StaleVectorIndexWriteError(
+                    f"Cannot commit newly created index for collection {self._collection_id!r}: "
+                    f"active generation {current.active_generation!r} already exists on disk."
+                )
+            if legacy_manifest_path.is_file():
+                raise StaleVectorIndexWriteError(
+                    f"Cannot commit newly created index for collection {self._collection_id!r}: "
+                    f"legacy index manifest already exists on disk."
+                )
+            return
+
+        if not active_path.is_file():
+            raise StaleVectorIndexWriteError(
+                f"Cannot commit save for collection {self._collection_id!r}: expected base generation "
+                f"{self._expected_active_generation!r}, but active pointer is missing."
+            )
+        current = self._read_active_pointer(
+            self._index_dir,
+            expected_collection_id=self._collection_id,
+        )
+        if current.active_generation != self._expected_active_generation:
+            raise StaleVectorIndexWriteError(
+                f"Stale write rejected for collection {self._collection_id!r}: instance was loaded "
+                f"from generation {self._expected_active_generation!r}, but active generation on disk "
+                f"is now {current.active_generation!r}."
+            )
+
     def save(self) -> Path:
         """Persist current index into a new verified generation and commit active.json under writer lock."""
         with _collection_writer_lock(self._index_dir):
             return self._save_locked()
 
     def _save_locked(self) -> Path:
+        self._verify_expected_base_generation_locked()
         gens_dir = self._index_dir / _GENERATIONS_DIRNAME
         gens_dir.mkdir(parents=True, exist_ok=True)
         gen_id, gen_seq = self._allocate_generation(self._index_dir)
@@ -1687,19 +1810,15 @@ class VectorCollectionIndex:
                     f"Active generation {pointer.active_generation!r} missing at {gen_dir}."
                 )
 
-            lease_fd = _try_acquire_reader_lease(gen_dir)
+            lease = _try_acquire_reader_lease(gen_dir)
             # Guard against a concurrent writer swapping active.json + cleaning gen_dir mid-open.
             try:
                 rechecked = cls._read_active_pointer(index_dir, expected_collection_id=collection_id)
-            except CorruptVectorIndexError:
-                if lease_fd is not None:
-                    _unlock_fd(lease_fd)
-                    os.close(lease_fd)
+            except Exception:
+                _release_reader_lease(lease)
                 raise
             if rechecked.active_generation != pointer.active_generation and attempt < 2:
-                if lease_fd is not None:
-                    _unlock_fd(lease_fd)
-                    os.close(lease_fd)
+                _release_reader_lease(lease)
                 continue
 
             try:
@@ -1716,12 +1835,7 @@ class VectorCollectionIndex:
                         f"and manifest ({manifest.generation_id!r})."
                     )
             except Exception:
-                if lease_fd is not None:
-                    _unlock_fd(lease_fd)
-                    try:
-                        os.close(lease_fd)
-                    except OSError:
-                        pass
+                _release_reader_lease(lease)
                 raise
 
             return cls(
@@ -1739,7 +1853,8 @@ class VectorCollectionIndex:
                 meta_conn=meta_conn,
                 meta_db_path=gen_dir / _META_DB_FILENAME,
                 readonly_committed=True,
-                reader_lease_fd=lease_fd,
+                reader_lease=lease,
+                expected_active_generation=pointer.active_generation,
             )
 
         raise CorruptVectorIndexError(
