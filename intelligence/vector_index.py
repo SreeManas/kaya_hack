@@ -1,12 +1,18 @@
-"""Persistent, collection-isolated FAISS IndexFlatIP vector index with streaming builds."""
+"""Persistent, collection-isolated FAISS IndexFlatIP store with crash-safe generation commits."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
 import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import weakref
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import islice
@@ -32,12 +38,52 @@ from repository.contracts import CollectionReader
 
 logger = logging.getLogger(__name__)
 
-VECTOR_INDEX_FORMAT_VERSION = 1
-_META_FILENAME = "corpus_meta.jsonl"
+LEGACY_VECTOR_INDEX_FORMAT_VERSION = 1
+VECTOR_INDEX_FORMAT_VERSION = 2
+VECTOR_ACTIVE_POINTER_VERSION = 1
+
+_META_DB_FILENAME = "metadata.sqlite3"
+_LEGACY_META_FILENAME = "corpus_meta.jsonl"
 _FAISS_FILENAME = "vector.faiss"
 _MANIFEST_FILENAME = "manifest.json"
+_ACTIVE_POINTER_FILENAME = "active.json"
+_GENERATIONS_DIRNAME = "generations"
+_GEN_SEQ_PATTERN = re.compile(r"^gen_(\d+)_[0-9a-f]+$")
 _HASH_CHUNK_BYTES = 65_536
 _PAGE_CACHE_CAPACITY = 512
+
+_METADATA_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chunk_metadata (
+    position INTEGER PRIMARY KEY CHECK (position >= 0),
+    collection_id TEXT NOT NULL CHECK (length(trim(collection_id)) > 0),
+    document_id TEXT NOT NULL CHECK (length(trim(document_id)) > 0),
+    page_number INTEGER NOT NULL CHECK (page_number >= 1),
+    chunk_id TEXT NOT NULL CHECK (length(trim(chunk_id)) > 0),
+    chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+    source_type TEXT NOT NULL CHECK (source_type IN ('chunk', 'table')),
+    extraction_method TEXT CHECK (extraction_method IS NULL OR length(trim(extraction_method)) > 0),
+    is_partial_page INTEGER NOT NULL CHECK (is_partial_page IN (0, 1)),
+    page_status TEXT NOT NULL CHECK (page_status IN ('processed', 'failed', 'missing')),
+    text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+    text_hash TEXT NOT NULL CHECK (length(trim(text_hash)) > 0)
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chunk_meta_id
+    ON chunk_metadata(chunk_id);
+
+CREATE INDEX IF NOT EXISTS idx_chunk_meta_filter
+    ON chunk_metadata(document_id, page_number, source_type, extraction_method);
+"""
+
+_TEMP_SEEN_SCHEMA = """
+CREATE TABLE seen_live (
+    chunk_id TEXT PRIMARY KEY CHECK (length(trim(chunk_id)) > 0),
+    text_hash TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    page_number INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL
+) STRICT;
+"""
 
 
 class VectorIndexError(RuntimeError):
@@ -49,7 +95,7 @@ class VectorIndexNotFoundError(VectorIndexError, FileNotFoundError):
 
 
 class CorruptVectorIndexError(VectorIndexError):
-    """Persisted FAISS, metadata, or manifest file is corrupt, incomplete, or fails checksum."""
+    """Persisted FAISS, metadata, manifest, or active pointer is corrupt or fails checksum."""
 
 
 class VectorIndexCompatibilityError(VectorIndexError):
@@ -61,7 +107,7 @@ class VectorIndexConflictError(VectorIndexError):
 
 
 class VectorChunkMetadata(PageSource):
-    """One serialized metadata row aligned to a 0-based FAISS vector position."""
+    """One persisted chunk metadata row aligned to a 0-based FAISS vector position."""
 
     position: Count
     chunk_id: NonBlank
@@ -93,7 +139,7 @@ class VectorChunkMetadata(PageSource):
 
 
 class VectorIndexManifest(Contract):
-    """Integrity and compatibility manifest for a persisted collection FAISS index."""
+    """Integrity and compatibility manifest for a collection FAISS generation."""
 
     format_version: int = Field(default=VECTOR_INDEX_FORMAT_VERSION, ge=1)
     collection_id: NonBlank
@@ -105,6 +151,8 @@ class VectorIndexManifest(Contract):
     updated_at: NonBlank
     metadata_sha256: NonBlank
     faiss_sha256: NonBlank | None = None
+    generation_id: NonBlank | None = None
+    metadata_format: Literal["sqlite", "jsonl"] = "sqlite"
 
     @model_validator(mode="after")
     def validate_manifest_consistency(self) -> VectorIndexManifest:
@@ -117,6 +165,17 @@ class VectorIndexManifest(Contract):
             if self.faiss_sha256 is None:
                 raise ValueError("Non-empty index requires faiss_sha256 checksum")
         return self
+
+
+class ActiveGenerationPointer(Contract):
+    """Atomic commit marker pointing to the active self-contained index generation."""
+
+    pointer_version: int = Field(default=VECTOR_ACTIVE_POINTER_VERSION, ge=1)
+    collection_id: NonBlank
+    active_generation: NonBlank
+    generation_seq: int = Field(ge=1)
+    format_version: int = Field(default=VECTOR_INDEX_FORMAT_VERSION, ge=1)
+    committed_at: NonBlank
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +200,64 @@ def _sha256_file(path: Path) -> str:
         while chunk := fh.read(_HASH_CHUNK_BYTES):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _fsync_file(path: Path) -> None:
+    with path.open("rb") as fh:
+        os.fsync(fh.fileno())
+
+
+def _fsync_dir(path: Path) -> None:
+    if not hasattr(os, "O_RDONLY"):
+        return
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _connect_sqlite(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
+    if read_only:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, isolation_level=None)
+        conn.execute("PRAGMA query_only = ON")
+    else:
+        conn = sqlite3.connect(path, isolation_level=None)
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def _init_metadata_db(path: Path) -> sqlite3.Connection:
+    conn = _connect_sqlite(path, read_only=False)
+    conn.executescript(_METADATA_SCHEMA)
+    return conn
+
+
+def _copy_sqlite_db(src_conn: sqlite3.Connection, dst_path: Path) -> sqlite3.Connection:
+    dst_conn = _connect_sqlite(dst_path, read_only=False)
+    src_conn.backup(dst_conn)
+    return dst_conn
+
+
+def _finalize_cleanup(conn_holder: list[sqlite3.Connection | None], temp_dir: str | None) -> None:
+    if conn_holder and conn_holder[0] is not None:
+        try:
+            conn_holder[0].close()
+        except sqlite3.Error:
+            pass
+        conn_holder[0] = None
+    if temp_dir is not None:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def _resolve_index_root(config: Config | IntelligenceConfig) -> Path:
@@ -231,6 +348,182 @@ def _collect_partial_pages(reader: CollectionReader) -> set[tuple[str, int]]:
     return partial
 
 
+def _row_to_chunk_metadata(row: tuple[object, ...]) -> VectorChunkMetadata:
+    return VectorChunkMetadata(
+        position=int(row[0]),  # type: ignore[arg-type]
+        collection_id=str(row[1]),
+        document_id=str(row[2]),
+        page_number=int(row[3]),  # type: ignore[arg-type]
+        chunk_id=str(row[4]),
+        chunk_index=int(row[5]),  # type: ignore[arg-type]
+        source_type=row[6],  # type: ignore[arg-type]
+        extraction_method=row[7],  # type: ignore[arg-type]
+        is_partial_page=bool(row[8]),
+        page_status=row[9],  # type: ignore[arg-type]
+        text=str(row[10]),
+        text_hash=str(row[11]),
+    )
+
+
+def _insert_metadata_rows(
+    conn: sqlite3.Connection,
+    rows: list[tuple[object, ...]],
+) -> None:
+    if not rows:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.executemany(
+            """
+            INSERT INTO chunk_metadata (
+                position, collection_id, document_id, page_number, chunk_id, chunk_index,
+                source_type, extraction_method, is_partial_page, page_status, text, text_hash
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _verify_sqlite_metadata_file(
+    meta_path: Path,
+    *,
+    collection_id: str,
+    expected_count: int,
+) -> tuple[sqlite3.Connection, int]:
+    """Validate SQLite chunk_metadata invariants without loading all rows into Python objects."""
+    try:
+        conn = _connect_sqlite(meta_path, read_only=True)
+    except sqlite3.Error as exc:
+        raise CorruptVectorIndexError(
+            f"Cannot open metadata database {meta_path} for {collection_id!r}: {exc}"
+        ) from exc
+
+    try:
+        stats = conn.execute(
+            "SELECT COUNT(*), MIN(position), MAX(position) FROM chunk_metadata"
+        ).fetchone()
+        assert stats is not None
+        actual_count = int(stats[0])
+        if actual_count != expected_count:
+            raise CorruptVectorIndexError(
+                f"Metadata row count ({actual_count}) disagrees with manifest unit_count ({expected_count})."
+            )
+        if actual_count > 0:
+            min_pos, max_pos = int(stats[1]), int(stats[2])
+            if min_pos != 0 or max_pos != actual_count - 1:
+                raise CorruptVectorIndexError(
+                    f"Contiguous 0-based position mapping violated: min={min_pos}, max={max_pos}, count={actual_count}."
+                )
+        bad_col = conn.execute(
+            "SELECT collection_id, chunk_id FROM chunk_metadata WHERE collection_id != ? LIMIT 1",
+            (collection_id,),
+        ).fetchone()
+        if bad_col is not None:
+            raise CorruptVectorIndexError(
+                f"Cross-collection chunk {bad_col[1]} ({bad_col[0]!r}) in index."
+            )
+        return conn, actual_count
+    except CorruptVectorIndexError:
+        conn.close()
+        raise
+    except sqlite3.Error as exc:
+        conn.close()
+        raise CorruptVectorIndexError(f"Corrupt metadata database {meta_path}: {exc}") from exc
+
+
+def _verify_generation_dir(
+    gen_dir: Path,
+    *,
+    collection_id: str,
+    expected_embedding_model: str | None = None,
+    expected_dimension: int | None = None,
+) -> tuple[VectorIndexManifest, faiss.IndexFlatIP | None, sqlite3.Connection]:
+    """Validate manifest, checksums, FAISS index, and SQLite metadata in a generation directory."""
+    manifest_path = gen_dir / _MANIFEST_FILENAME
+    meta_path = gen_dir / _META_DB_FILENAME
+    faiss_path = gen_dir / _FAISS_FILENAME
+
+    if not manifest_path.is_file():
+        raise CorruptVectorIndexError(f"Missing generation manifest at {manifest_path}.")
+
+    try:
+        manifest = VectorIndexManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
+        raise CorruptVectorIndexError(
+            f"Corrupt vector index manifest for collection {collection_id!r}: {exc}"
+        ) from exc
+
+    if manifest.format_version != VECTOR_INDEX_FORMAT_VERSION:
+        raise VectorIndexCompatibilityError(
+            f"Unsupported vector index format_version {manifest.format_version}; "
+            f"expected {VECTOR_INDEX_FORMAT_VERSION}."
+        )
+    if manifest.collection_id != collection_id:
+        raise VectorIndexCompatibilityError(
+            f"Index manifest belongs to collection {manifest.collection_id!r}, "
+            f"cannot load for {collection_id!r}."
+        )
+    if manifest.metadata_format != "sqlite":
+        raise CorruptVectorIndexError(
+            f"Generation manifest has unexpected metadata_format {manifest.metadata_format!r}."
+        )
+    if expected_embedding_model is not None and manifest.embedding_model != expected_embedding_model.strip():
+        raise VectorIndexCompatibilityError(
+            f"Embedding model mismatch: persisted index uses {manifest.embedding_model!r}, "
+            f"configured model is {expected_embedding_model.strip()!r}."
+        )
+    if expected_dimension is not None and manifest.dimension > 0 and manifest.dimension != expected_dimension:
+        raise VectorIndexCompatibilityError(
+            f"Embedding dimension mismatch: persisted index has dimension {manifest.dimension}, "
+            f"configured dimension is {expected_dimension}."
+        )
+
+    if not meta_path.is_file():
+        raise CorruptVectorIndexError(f"Incomplete generation: missing metadata database {meta_path}.")
+    if _sha256_file(meta_path) != manifest.metadata_sha256:
+        raise CorruptVectorIndexError(
+            f"Metadata checksum mismatch for collection {collection_id!r}; generation may be corrupt."
+        )
+
+    faiss_index: faiss.IndexFlatIP | None = None
+    if manifest.unit_count > 0:
+        if not faiss_path.is_file():
+            raise CorruptVectorIndexError(f"Incomplete generation: missing FAISS file {faiss_path}.")
+        if _sha256_file(faiss_path) != manifest.faiss_sha256:
+            raise CorruptVectorIndexError(
+                f"FAISS checksum mismatch for collection {collection_id!r}; generation may be corrupt."
+            )
+        try:
+            raw_index = faiss.read_index(str(faiss_path))
+        except Exception as exc:
+            raise CorruptVectorIndexError(f"Failed to deserialize FAISS index {faiss_path}: {exc}") from exc
+        if not isinstance(raw_index, faiss.IndexFlatIP):
+            raise CorruptVectorIndexError(
+                f"Unexpected FAISS index type {type(raw_index).__name__}; expected IndexFlatIP."
+            )
+        if int(raw_index.d) != manifest.dimension:
+            raise CorruptVectorIndexError(
+                f"FAISS index dimension ({raw_index.d}) disagrees with manifest ({manifest.dimension})."
+            )
+        if int(raw_index.ntotal) != manifest.unit_count:
+            raise CorruptVectorIndexError(
+                f"FAISS vector count ({raw_index.ntotal}) disagrees with manifest ({manifest.unit_count})."
+            )
+        faiss_index = raw_index
+
+    meta_conn, _ = _verify_sqlite_metadata_file(
+        meta_path,
+        collection_id=collection_id,
+        expected_count=manifest.unit_count,
+    )
+    return manifest, faiss_index, meta_conn
+
+
 class VectorCollectionIndex:
     """Persistent exact-cosine FAISS IndexFlatIP store scoped to one collection."""
 
@@ -245,6 +538,13 @@ class VectorCollectionIndex:
         created_at: str | None = None,
         updated_at: str | None = None,
         faiss_index: faiss.IndexFlatIP | None = None,
+        unit_count: int = 0,
+        active_generation: str | None = None,
+        generation_seq: int = 0,
+        meta_conn: sqlite3.Connection | None = None,
+        meta_db_path: Path | None = None,
+        readonly_committed: bool = False,
+        temp_work_dir: str | None = None,
     ) -> None:
         if not isinstance(collection_id, str) or not collection_id.strip():
             raise ValueError("collection_id must be a nonblank string")
@@ -266,17 +566,15 @@ class VectorCollectionIndex:
             if faiss_index is not None
             else (faiss.IndexFlatIP(dimension) if dimension > 0 else None)
         )
-
-        # Lightweight filter/lookup state keyed by 0-based FAISS row position.
-        self._disk_meta_path: Path | None = None
-        self._disk_offsets: list[int] = []
-        self._pending_lines: dict[int, str] = {}
-        self._doc_ids: list[str] = []
-        self._page_numbers: list[int] = []
-        self._source_types: list[Literal["chunk", "table"]] = []
-        self._extraction_methods: list[str | None] = []
-        self._chunk_identity: dict[str, tuple[str, str, int, int]] = {}
-        self._fingerprint_hasher = hashlib.sha256()
+        self._unit_count = unit_count
+        self._active_generation = active_generation
+        self._generation_seq = generation_seq
+        self._meta_db_path = meta_db_path
+        self._readonly_committed = readonly_committed
+        self._temp_work_dir = temp_work_dir
+        self._conn_holder: list[sqlite3.Connection | None] = [meta_conn]
+        self._finalizer = weakref.finalize(self, _finalize_cleanup, self._conn_holder, self._temp_work_dir)
+        self._needs_fingerprint_recompute = False
 
     @classmethod
     def create_empty(
@@ -311,6 +609,16 @@ class VectorCollectionIndex:
             corpus_fingerprint=f"empty:{hashlib.sha256(b'').hexdigest()}",
         )
 
+    def close(self) -> None:
+        """Release any open SQLite metadata connection and temporary staging directory."""
+        self._finalizer()
+
+    def __enter__(self) -> VectorCollectionIndex:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     @property
     def collection_id(self) -> str:
         return self._collection_id
@@ -325,7 +633,7 @@ class VectorCollectionIndex:
 
     @property
     def unit_count(self) -> int:
-        return len(self._doc_ids)
+        return self._unit_count
 
     @property
     def index_dir(self) -> Path:
@@ -343,56 +651,98 @@ class VectorCollectionIndex:
     def updated_at(self) -> str:
         return self._updated_at
 
+    @property
+    def active_generation(self) -> str | None:
+        return self._active_generation
+
+    def _ensure_meta_conn(self, *, writable: bool) -> sqlite3.Connection:
+        existing_conn = self._conn_holder[0]
+        if not writable and existing_conn is not None:
+            return existing_conn
+
+        if existing_conn is None and self._meta_db_path is None:
+            temp_dir = tempfile.mkdtemp(prefix="ledis_vec_meta_")
+            work_path = Path(temp_dir) / _META_DB_FILENAME
+            conn = _init_metadata_db(work_path)
+            self._replace_working_state(conn, work_path, temp_dir, readonly=False)
+            return conn
+
+        if writable and self._readonly_committed:
+            assert existing_conn is not None
+            temp_dir = tempfile.mkdtemp(prefix="ledis_vec_cow_")
+            work_path = Path(temp_dir) / _META_DB_FILENAME
+            cloned = _copy_sqlite_db(existing_conn, work_path)
+            self._replace_working_state(cloned, work_path, temp_dir, readonly=False)
+            return cloned
+
+        assert existing_conn is not None
+        return existing_conn
+
+    def _replace_working_state(
+        self,
+        new_conn: sqlite3.Connection | None,
+        new_db_path: Path | None,
+        new_temp_dir: str | None,
+        *,
+        readonly: bool,
+    ) -> None:
+        old_conn = self._conn_holder[0]
+        old_temp = self._temp_work_dir
+        self._finalizer.detach()
+        if old_conn is not None:
+            try:
+                old_conn.close()
+            except sqlite3.Error:
+                pass
+        if old_temp is not None:
+            shutil.rmtree(old_temp, ignore_errors=True)
+        self._conn_holder = [new_conn]
+        self._meta_db_path = new_db_path
+        self._temp_work_dir = new_temp_dir
+        self._readonly_committed = readonly
+        self._finalizer = weakref.finalize(self, _finalize_cleanup, self._conn_holder, self._temp_work_dir)
+
     def has_chunk(self, chunk_id: str) -> bool:
-        return chunk_id in self._chunk_identity
+        if self._unit_count == 0 or (self._conn_holder[0] is None and self._meta_db_path is None):
+            return False
+        conn = self._ensure_meta_conn(writable=False)
+        row = conn.execute("SELECT 1 FROM chunk_metadata WHERE chunk_id = ?", (chunk_id,)).fetchone()
+        return row is not None
 
-    def _next_position(self) -> int:
-        return len(self._doc_ids)
+    def _lookup_chunk_signature(self, chunk_id: str) -> tuple[str, str, int, int] | None:
+        if self._unit_count == 0 or (self._conn_holder[0] is None and self._meta_db_path is None):
+            return None
+        conn = self._ensure_meta_conn(writable=False)
+        row = conn.execute(
+            "SELECT text_hash, document_id, page_number, chunk_index FROM chunk_metadata WHERE chunk_id = ?",
+            (chunk_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row[0]), str(row[1]), int(row[2]), int(row[3])
 
-    def _append_metadata_state(self, meta: VectorChunkMetadata, *, line_json: str, disk_offset: int | None) -> None:
-        self._doc_ids.append(meta.document_id)
-        self._page_numbers.append(meta.page_number)
-        self._source_types.append(meta.source_type)
-        self._extraction_methods.append(meta.extraction_method)
-        self._chunk_identity[meta.chunk_id] = (
-            meta.text_hash,
-            meta.document_id,
-            meta.page_number,
-            meta.chunk_index,
-        )
-        if disk_offset is not None:
-            self._disk_offsets.append(disk_offset)
-        else:
-            self._pending_lines[meta.position] = line_json
-
-        fingerprint_line = (
-            f"{meta.chunk_id}\t{meta.document_id}\t{meta.page_number}\t"
-            f"{meta.chunk_index}\t{meta.text_hash}\n"
-        )
-        self._fingerprint_hasher.update(fingerprint_line.encode("utf-8"))
-        self._corpus_fingerprint = self._fingerprint_hasher.hexdigest()
-
-    def _read_metadata_at(self, position: int) -> VectorChunkMetadata:
-        if position < 0 or position >= self.unit_count:
-            raise CorruptVectorIndexError(f"Vector position {position} out of range [0, {self.unit_count}).")
-        pending_line = self._pending_lines.get(position)
-        if pending_line is not None:
-            return VectorChunkMetadata.model_validate_json(pending_line)
-
-        if self._disk_meta_path is None or position >= len(self._disk_offsets):
-            raise CorruptVectorIndexError(
-                f"Metadata offset missing for vector position {position} in collection {self._collection_id!r}."
-            )
-        offset = self._disk_offsets[position]
-        try:
-            with self._disk_meta_path.open("rb") as fh:
-                fh.seek(offset)
-                raw_line = fh.readline()
-            return VectorChunkMetadata.model_validate_json(raw_line.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValidationError) as exc:
-            raise CorruptVectorIndexError(
-                f"Failed to read corrupt metadata at position {position}: {exc}"
-            ) from exc
+    def _read_metadata_batch(self, positions: list[int]) -> dict[int, VectorChunkMetadata]:
+        if not positions or (self._conn_holder[0] is None and self._meta_db_path is None):
+            return {}
+        conn = self._ensure_meta_conn(writable=False)
+        placeholders = ",".join("?" for _ in positions)
+        rows = conn.execute(
+            f"""
+            SELECT position, collection_id, document_id, page_number, chunk_id, chunk_index,
+                   source_type, extraction_method, is_partial_page, page_status, text, text_hash
+            FROM chunk_metadata
+            WHERE position IN ({placeholders})
+            """,
+            tuple(positions),
+        ).fetchall()
+        result: dict[int, VectorChunkMetadata] = {}
+        for row in rows:
+            try:
+                meta = _row_to_chunk_metadata(row)
+            except (ValidationError, ValueError, TypeError) as exc:
+                raise CorruptVectorIndexError(f"Corrupt metadata row for position {row[0]}: {exc}") from exc
+            result[meta.position] = meta
+        return result
 
     def add_embeddings(
         self,
@@ -404,7 +754,7 @@ class VectorCollectionIndex:
         partial_pages: set[tuple[str, int]] | frozenset[tuple[str, int]] | None = None,
         source_type: Literal["chunk", "table"] = "chunk",
     ) -> AddEmbeddingsResult:
-        """Validate, normalize, deduplicate, and append chunk embeddings in batch order."""
+        """Validate, normalize, deduplicate, and append chunk embeddings using disk-backed metadata."""
         if len(chunks) == 0:
             vec_arr = np.asarray(vectors)
             if vec_arr.ndim >= 1 and vec_arr.shape[0] != 0:
@@ -428,11 +778,13 @@ class VectorCollectionIndex:
         elif self._faiss_index is None:
             self._faiss_index = faiss.IndexFlatIP(self._dimension)
 
+        conn = self._ensure_meta_conn(writable=True)
         keep_rows: list[int] = []
-        keep_metadata: list[tuple[VectorChunkMetadata, str]] = []
+        db_rows: list[tuple[object, ...]] = []
+        fp_lines: list[str] = []
         skipped_duplicates = 0
         batch_seen: dict[str, tuple[str, str, int, int]] = {}
-        next_pos = self._next_position()
+        next_pos = self._unit_count
 
         for row_idx, chunk in enumerate(chunks):
             if chunk.collection_id != self._collection_id:
@@ -443,7 +795,15 @@ class VectorCollectionIndex:
             t_hash = _sha256_text(chunk.text)
             incoming_sig = (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index)
 
-            existing_sig = self._chunk_identity.get(chunk.chunk_id) or batch_seen.get(chunk.chunk_id)
+            existing_sig = batch_seen.get(chunk.chunk_id)
+            if existing_sig is None:
+                row = conn.execute(
+                    "SELECT text_hash, document_id, page_number, chunk_index FROM chunk_metadata WHERE chunk_id = ?",
+                    (chunk.chunk_id,),
+                ).fetchone()
+                if row is not None:
+                    existing_sig = (str(row[0]), str(row[1]), int(row[2]), int(row[3]))
+
             if existing_sig is not None:
                 if existing_sig == incoming_sig:
                     skipped_duplicates += 1
@@ -459,50 +819,70 @@ class VectorCollectionIndex:
             ext_method = extraction_methods.get(page_key) if extraction_methods is not None else None
             is_partial = page_key in partial_pages if partial_pages is not None else False
 
-            meta = VectorChunkMetadata(
-                position=next_pos,
-                collection_id=chunk.collection_id,
-                document_id=chunk.document_id,
-                page_number=chunk.page_number,
-                chunk_id=chunk.chunk_id,
-                chunk_index=chunk.chunk_index,
-                source_type=source_type,
-                extraction_method=ext_method,
-                is_partial_page=is_partial,
-                page_status=page_status,
-                text=chunk.text,
-                text_hash=t_hash,
+            db_rows.append(
+                (
+                    next_pos,
+                    chunk.collection_id,
+                    chunk.document_id,
+                    chunk.page_number,
+                    chunk.chunk_id,
+                    chunk.chunk_index,
+                    source_type,
+                    ext_method,
+                    int(is_partial),
+                    page_status,
+                    chunk.text,
+                    t_hash,
+                )
+            )
+            fp_lines.append(
+                f"{chunk.chunk_id}\t{chunk.document_id}\t{chunk.page_number}\t"
+                f"{chunk.chunk_index}\t{t_hash}\n"
             )
             keep_rows.append(row_idx)
-            keep_metadata.append((meta, meta.model_dump_json()))
             next_pos += 1
 
         if not keep_rows:
             return AddEmbeddingsResult(added=0, skipped_duplicates=skipped_duplicates)
 
         selected_vectors = np.ascontiguousarray(normalized_vectors[keep_rows], dtype=np.float32)
+        _insert_metadata_rows(conn, db_rows)
         self._faiss_index.add(selected_vectors)
-        for meta, line_json in keep_metadata:
-            self._append_metadata_state(meta, line_json=line_json, disk_offset=None)
+        self._unit_count = next_pos
+        self._needs_fingerprint_recompute = True
         self._updated_at = _utc_now()
 
         return AddEmbeddingsResult(added=len(keep_rows), skipped_duplicates=skipped_duplicates)
 
-    def _matches_filter(self, pos: int, filters: RetrievalFilter) -> bool:
-        if filters.document_ids is not None and self._doc_ids[pos] not in filters.document_ids:
-            return False
-        page_num = self._page_numbers[pos]
-        if filters.min_page is not None and page_num < filters.min_page:
-            return False
-        if filters.max_page is not None and page_num > filters.max_page:
-            return False
-        if filters.source_types is not None and self._source_types[pos] not in filters.source_types:
-            return False
+    def _query_filtered_positions(self, filters: RetrievalFilter) -> list[int]:
+        if self._unit_count == 0 or (self._conn_holder[0] is None and self._meta_db_path is None):
+            return []
+        conn = self._ensure_meta_conn(writable=False)
+        clauses: list[str] = []
+        params: list[object] = []
+
+        if filters.document_ids is not None:
+            placeholders = ",".join("?" for _ in filters.document_ids)
+            clauses.append(f"document_id IN ({placeholders})")
+            params.extend(filters.document_ids)
+        if filters.min_page is not None:
+            clauses.append("page_number >= ?")
+            params.append(filters.min_page)
+        if filters.max_page is not None:
+            clauses.append("page_number <= ?")
+            params.append(filters.max_page)
+        if filters.source_types is not None:
+            placeholders = ",".join("?" for _ in filters.source_types)
+            clauses.append(f"source_type IN ({placeholders})")
+            params.extend(filters.source_types)
         if filters.extraction_methods is not None:
-            method = self._extraction_methods[pos]
-            if method is None or method not in filters.extraction_methods:
-                return False
-        return True
+            placeholders = ",".join("?" for _ in filters.extraction_methods)
+            clauses.append(f"extraction_method IN ({placeholders})")
+            params.extend(filters.extraction_methods)
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT position FROM chunk_metadata {where_sql} ORDER BY position"
+        return [int(row[0]) for row in conn.execute(sql, tuple(params)).fetchall()]
 
     def search(
         self,
@@ -511,7 +891,7 @@ class VectorCollectionIndex:
         top_k: int = 8,
         filters: RetrievalFilter | None = None,
     ) -> tuple[VectorSearchHit, ...]:
-        """Search exact cosine similarity over indexed chunks with optional metadata filtering."""
+        """Search exact cosine similarity over indexed chunks with SQLite-backed filtering."""
         if type(top_k) is not int or top_k < 1:
             raise ValueError("top_k must be a positive integer.")
 
@@ -529,13 +909,11 @@ class VectorCollectionIndex:
                 f"Query vector dimension {q_dim} does not match index dimension {self._dimension}."
             )
 
-        if self.unit_count == 0 or self._faiss_index is None or self._faiss_index.ntotal == 0:
+        if self._unit_count == 0 or self._faiss_index is None or self._faiss_index.ntotal == 0:
             return ()
 
         if filters is not None:
-            matching_positions = [
-                pos for pos in range(self.unit_count) if self._matches_filter(pos, filters)
-            ]
+            matching_positions = self._query_filtered_positions(filters)
             if not matching_positions:
                 return ()
             k = min(top_k, len(matching_positions))
@@ -543,15 +921,24 @@ class VectorCollectionIndex:
             params = faiss.SearchParameters(sel=selector)
             scores, ids = self._faiss_index.search(q_vec, k, params=params)
         else:
-            k = min(top_k, self.unit_count)
+            k = min(top_k, self._unit_count)
             scores, ids = self._faiss_index.search(q_vec, k)
+
+        positions = [int(raw_pos) for raw_pos in ids[0] if int(raw_pos) >= 0]
+        if not positions:
+            return ()
+        meta_map = self._read_metadata_batch(positions)
 
         hits: list[VectorSearchHit] = []
         for rank_idx, (raw_score, raw_pos) in enumerate(zip(scores[0], ids[0]), start=1):
             pos = int(raw_pos)
             if pos < 0:
                 continue
-            meta = self._read_metadata_at(pos)
+            meta = meta_map.get(pos)
+            if meta is None:
+                raise CorruptVectorIndexError(
+                    f"Metadata missing for FAISS position {pos} in collection {self._collection_id!r}."
+                )
             if meta.collection_id != self._collection_id:
                 raise CorruptVectorIndexError(
                     f"Cross-collection metadata detected at position {pos}: "
@@ -561,87 +948,451 @@ class VectorCollectionIndex:
             hits.append(meta.to_search_hit(score=clamped_score, rank=rank_idx))
         return tuple(hits)
 
-    def save(self) -> Path:
-        """Atomically persist vector.faiss, corpus_meta.jsonl, and manifest.json to disk."""
-        self._index_dir.mkdir(parents=True, exist_ok=True)
-        suffix = f".tmp.{os.getpid()}.{uuid4().hex[:8]}"
-        meta_path = self._index_dir / _META_FILENAME
-        faiss_path = self._index_dir / _FAISS_FILENAME
-        manifest_path = self._index_dir / _MANIFEST_FILENAME
+    @classmethod
+    def _allocate_generation(cls, index_dir: Path) -> tuple[str, int]:
+        max_seq = 0
+        active_path = index_dir / _ACTIVE_POINTER_FILENAME
+        if active_path.is_file():
+            try:
+                pointer = ActiveGenerationPointer.model_validate_json(active_path.read_text(encoding="utf-8"))
+                max_seq = max(max_seq, pointer.generation_seq)
+            except (OSError, UnicodeDecodeError, ValidationError, ValueError):
+                pass
+        gens_dir = index_dir / _GENERATIONS_DIRNAME
+        if gens_dir.is_dir():
+            for child in gens_dir.iterdir():
+                match = _GEN_SEQ_PATTERN.match(child.name)
+                if match:
+                    max_seq = max(max_seq, int(match.group(1)))
+        next_seq = max_seq + 1
+        return f"gen_{next_seq:06d}_{uuid4().hex[:8]}", next_seq
 
-        tmp_meta = self._index_dir / f"{_META_FILENAME}{suffix}"
-        tmp_faiss = self._index_dir / f"{_FAISS_FILENAME}{suffix}"
-        tmp_manifest = self._index_dir / f"{_MANIFEST_FILENAME}{suffix}"
+    @classmethod
+    def _stage_metadata_db(cls, src_conn: sqlite3.Connection | None, staging_dir: Path) -> Path:
+        dst_path = staging_dir / _META_DB_FILENAME
+        if src_conn is not None:
+            dst_conn = _copy_sqlite_db(src_conn, dst_path)
+            dst_conn.close()
+        else:
+            dst_conn = _init_metadata_db(dst_path)
+            dst_conn.close()
+        _fsync_file(dst_path)
+        return dst_path
 
-        new_offsets: list[int] = []
+    @classmethod
+    def _stage_faiss_index(
+        cls,
+        faiss_index: faiss.IndexFlatIP | None,
+        staging_dir: Path,
+        *,
+        unit_count: int,
+    ) -> str | None:
+        if unit_count == 0:
+            return None
+        if faiss_index is None or int(faiss_index.ntotal) != unit_count:
+            raise CorruptVectorIndexError(
+                f"FAISS vector count mismatch during staging: index has "
+                f"{faiss_index.ntotal if faiss_index else 0}, expected {unit_count}."
+            )
+        faiss_path = staging_dir / _FAISS_FILENAME
+        faiss.write_index(faiss_index, str(faiss_path))
+        _fsync_file(faiss_path)
+        return _sha256_file(faiss_path)
+
+    @classmethod
+    def _write_and_validate_manifest(
+        cls,
+        staging_dir: Path,
+        *,
+        collection_id: str,
+        embedding_model: str,
+        dimension: int,
+        unit_count: int,
+        corpus_fingerprint: str,
+        created_at: str,
+        updated_at: str,
+        generation_id: str,
+        metadata_sha256: str,
+        faiss_sha256: str | None,
+    ) -> VectorIndexManifest:
+        manifest = VectorIndexManifest(
+            format_version=VECTOR_INDEX_FORMAT_VERSION,
+            collection_id=collection_id,
+            embedding_model=embedding_model,
+            dimension=dimension,
+            unit_count=unit_count,
+            corpus_fingerprint=corpus_fingerprint,
+            created_at=created_at,
+            updated_at=updated_at,
+            metadata_sha256=metadata_sha256,
+            faiss_sha256=faiss_sha256,
+            generation_id=generation_id,
+            metadata_format="sqlite",
+        )
+        manifest_path = staging_dir / _MANIFEST_FILENAME
+        manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+        _fsync_file(manifest_path)
+
+        # Pre-activation full integrity verification before touching active pointer.
+        _, _, check_conn = _verify_generation_dir(
+            staging_dir,
+            collection_id=collection_id,
+            expected_embedding_model=embedding_model,
+            expected_dimension=(dimension if dimension > 0 else None),
+        )
+        check_conn.close()
+        return manifest
+
+    @classmethod
+    def _commit_active_pointer(cls, index_dir: Path, pointer: ActiveGenerationPointer) -> None:
+        active_path = index_dir / _ACTIVE_POINTER_FILENAME
+        tmp_active = index_dir / f"{_ACTIVE_POINTER_FILENAME}.tmp.{os.getpid()}.{uuid4().hex[:8]}"
         try:
-            with tmp_meta.open("wb") as out_fh:
-                if self._disk_meta_path is not None and self._disk_offsets:
-                    with self._disk_meta_path.open("rb") as in_fh:
-                        for offset in self._disk_offsets:
-                            in_fh.seek(offset)
-                            line_bytes = in_fh.readline()
-                            new_offsets.append(out_fh.tell())
-                            out_fh.write(line_bytes)
+            tmp_active.write_text(pointer.model_dump_json(indent=2), encoding="utf-8")
+            _fsync_file(tmp_active)
+            os.replace(tmp_active, active_path)
+            _fsync_dir(index_dir)
+        finally:
+            if tmp_active.exists():
+                try:
+                    tmp_active.unlink()
+                except OSError:
+                    pass
 
-                for pos in range(len(self._disk_offsets), self.unit_count):
-                    line_json = self._pending_lines.get(pos)
-                    if line_json is None:
-                        raise CorruptVectorIndexError(f"Missing pending metadata for position {pos}.")
-                    encoded = (line_json + "\n").encode("utf-8")
-                    new_offsets.append(out_fh.tell())
-                    out_fh.write(encoded)
-                out_fh.flush()
+    @classmethod
+    def _cleanup_obsolete_generations(
+        cls,
+        index_dir: Path,
+        *,
+        active_generation: str,
+        remove_legacy_root_files: bool = False,
+    ) -> None:
+        gens_dir = index_dir / _GENERATIONS_DIRNAME
+        if gens_dir.is_dir():
+            for child in gens_dir.iterdir():
+                if child.name == active_generation:
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        if remove_legacy_root_files:
+            for legacy_name in (_LEGACY_META_FILENAME, _FAISS_FILENAME, _MANIFEST_FILENAME):
+                legacy_path = index_dir / legacy_name
+                if legacy_path.is_file():
+                    legacy_path.unlink()
 
-            metadata_sha = _sha256_file(tmp_meta)
+    def _commit_staged_generation(
+        self,
+        staging_dir: Path,
+        *,
+        gen_id: str,
+        gen_seq: int,
+        manifest: VectorIndexManifest,
+        faiss_index: faiss.IndexFlatIP | None,
+        remove_legacy_root_files: bool = False,
+    ) -> Path:
+        gens_dir = self._index_dir / _GENERATIONS_DIRNAME
+        gens_dir.mkdir(parents=True, exist_ok=True)
+        final_gen_dir = gens_dir / gen_id
 
-            faiss_sha: str | None = None
-            if self.unit_count > 0:
-                if self._faiss_index is None or self._faiss_index.ntotal != self.unit_count:
-                    raise CorruptVectorIndexError(
-                        f"FAISS vector count mismatch during save: index has "
-                        f"{self._faiss_index.ntotal if self._faiss_index else 0}, expected {self.unit_count}."
-                    )
-                faiss.write_index(self._faiss_index, str(tmp_faiss))
-                faiss_sha = _sha256_file(tmp_faiss)
+        # Close any handle to staging DB cleanly on caller before atomic directory rename.
+        if self._conn_holder[0] is not None and self._meta_db_path == staging_dir / _META_DB_FILENAME:
+            self._conn_holder[0].close()
+            self._conn_holder[0] = None
 
-            manifest = VectorIndexManifest(
-                format_version=VECTOR_INDEX_FORMAT_VERSION,
+        os.replace(staging_dir, final_gen_dir)
+        _fsync_dir(gens_dir)
+
+        pointer = ActiveGenerationPointer(
+            pointer_version=VECTOR_ACTIVE_POINTER_VERSION,
+            collection_id=self._collection_id,
+            active_generation=gen_id,
+            generation_seq=gen_seq,
+            format_version=VECTOR_INDEX_FORMAT_VERSION,
+            committed_at=_utc_now(),
+        )
+        self._commit_active_pointer(self._index_dir, pointer)
+
+        final_meta_path = final_gen_dir / _META_DB_FILENAME
+        ro_conn = _connect_sqlite(final_meta_path, read_only=True)
+        self._replace_working_state(ro_conn, final_meta_path, None, readonly=True)
+        self._active_generation = gen_id
+        self._generation_seq = gen_seq
+        self._faiss_index = faiss_index
+        self._unit_count = manifest.unit_count
+        self._corpus_fingerprint = manifest.corpus_fingerprint
+        self._created_at = manifest.created_at
+        self._updated_at = manifest.updated_at
+
+        try:
+            self._cleanup_obsolete_generations(
+                self._index_dir,
+                active_generation=gen_id,
+                remove_legacy_root_files=remove_legacy_root_files,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Post-commit cleanup failed for collection %r active generation %r: %s",
+                self._collection_id,
+                gen_id,
+                exc,
+            )
+
+        return self._index_dir
+
+    def save(self) -> Path:
+        """Persist current index into a new verified generation and commit active.json atomically."""
+        gens_dir = self._index_dir / _GENERATIONS_DIRNAME
+        gens_dir.mkdir(parents=True, exist_ok=True)
+        gen_id, gen_seq = self._allocate_generation(self._index_dir)
+        staging_dir = gens_dir / f".staging_{os.getpid()}_{uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            src_conn = (
+                self._ensure_meta_conn(writable=False)
+                if (self._conn_holder[0] is not None or self._meta_db_path is not None)
+                else None
+            )
+            if self._needs_fingerprint_recompute and src_conn is not None:
+                fp_hasher = hashlib.sha256()
+                for row in src_conn.execute(
+                    "SELECT chunk_id, document_id, page_number, chunk_index, text_hash FROM chunk_metadata ORDER BY position"
+                ):
+                    fp_hasher.update(f"{row[0]}\t{row[1]}\t{row[2]}\t{row[3]}\t{row[4]}\n".encode("utf-8"))
+                self._corpus_fingerprint = (
+                    f"empty:{fp_hasher.hexdigest()}" if self._unit_count == 0 else fp_hasher.hexdigest()
+                )
+                self._needs_fingerprint_recompute = False
+            staged_meta_path = self._stage_metadata_db(src_conn, staging_dir)
+            metadata_sha = _sha256_file(staged_meta_path)
+            faiss_sha = self._stage_faiss_index(
+                self._faiss_index,
+                staging_dir,
+                unit_count=self._unit_count,
+            )
+            manifest = self._write_and_validate_manifest(
+                staging_dir,
                 collection_id=self._collection_id,
                 embedding_model=self._embedding_model,
                 dimension=self._dimension,
-                unit_count=self.unit_count,
+                unit_count=self._unit_count,
                 corpus_fingerprint=self._corpus_fingerprint,
                 created_at=self._created_at,
                 updated_at=self._updated_at,
+                generation_id=gen_id,
                 metadata_sha256=metadata_sha,
                 faiss_sha256=faiss_sha,
             )
-            tmp_manifest.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-
-            os.replace(tmp_meta, meta_path)
-            if self.unit_count > 0:
-                os.replace(tmp_faiss, faiss_path)
-            elif faiss_path.exists():
-                faiss_path.unlink()
-            os.replace(tmp_manifest, manifest_path)
-
-            self._disk_meta_path = meta_path
-            self._disk_offsets = new_offsets
-            self._pending_lines.clear()
-            return self._index_dir
+            return self._commit_staged_generation(
+                staging_dir,
+                gen_id=gen_id,
+                gen_seq=gen_seq,
+                manifest=manifest,
+                faiss_index=(self._faiss_index if self._unit_count > 0 else None),
+            )
         finally:
-            for tmp in (tmp_meta, tmp_faiss, tmp_manifest):
-                if tmp.exists():
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     @classmethod
     def exists(cls, config: Config | IntelligenceConfig, collection_id: str) -> bool:
         index_dir = collection_vector_index_dir(config, collection_id)
-        return (index_dir / _MANIFEST_FILENAME).is_file()
+        return (
+            (index_dir / _ACTIVE_POINTER_FILENAME).is_file()
+            or (index_dir / _MANIFEST_FILENAME).is_file()
+        )
+
+    @classmethod
+    def _migrate_legacy_v1_index(
+        cls,
+        config: Config | IntelligenceConfig,
+        index_dir: Path,
+        collection_id: str,
+        *,
+        expected_embedding_model: str | None,
+        expected_dimension: int | None,
+    ) -> VectorCollectionIndex:
+        """Safely validate and migrate a legacy B2.1 v1 index to generation v2 without deleting old files first."""
+        manifest_path = index_dir / _MANIFEST_FILENAME
+        legacy_meta_path = index_dir / _LEGACY_META_FILENAME
+        legacy_faiss_path = index_dir / _FAISS_FILENAME
+
+        try:
+            manifest = VectorIndexManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
+            raise CorruptVectorIndexError(
+                f"Corrupt legacy vector index manifest for collection {collection_id!r}: {exc}"
+            ) from exc
+
+        if manifest.format_version != LEGACY_VECTOR_INDEX_FORMAT_VERSION:
+            raise VectorIndexCompatibilityError(
+                f"Unsupported legacy vector index format_version {manifest.format_version}; "
+                f"expected {LEGACY_VECTOR_INDEX_FORMAT_VERSION} or {VECTOR_INDEX_FORMAT_VERSION}."
+            )
+        if manifest.collection_id != collection_id:
+            raise VectorIndexCompatibilityError(
+                f"Index manifest belongs to collection {manifest.collection_id!r}, "
+                f"cannot load for {collection_id!r}."
+            )
+        if expected_embedding_model is not None and manifest.embedding_model != expected_embedding_model.strip():
+            raise VectorIndexCompatibilityError(
+                f"Embedding model mismatch: persisted index uses {manifest.embedding_model!r}, "
+                f"configured model is {expected_embedding_model.strip()!r}."
+            )
+        if expected_dimension is not None and manifest.dimension > 0 and manifest.dimension != expected_dimension:
+            raise VectorIndexCompatibilityError(
+                f"Embedding dimension mismatch: persisted index has dimension {manifest.dimension}, "
+                f"configured dimension is {expected_dimension}."
+            )
+
+        if not legacy_meta_path.is_file():
+            raise CorruptVectorIndexError(
+                f"Incomplete legacy vector index: missing metadata file {legacy_meta_path}."
+            )
+        if _sha256_file(legacy_meta_path) != manifest.metadata_sha256:
+            raise CorruptVectorIndexError(
+                f"Legacy metadata checksum mismatch for collection {collection_id!r}."
+            )
+
+        faiss_index: faiss.IndexFlatIP | None = None
+        if manifest.unit_count > 0:
+            if not legacy_faiss_path.is_file():
+                raise CorruptVectorIndexError(
+                    f"Incomplete legacy vector index: missing FAISS file {legacy_faiss_path}."
+                )
+            if _sha256_file(legacy_faiss_path) != manifest.faiss_sha256:
+                raise CorruptVectorIndexError(
+                    f"Legacy FAISS checksum mismatch for collection {collection_id!r}."
+                )
+            try:
+                raw_index = faiss.read_index(str(legacy_faiss_path))
+            except Exception as exc:
+                raise CorruptVectorIndexError(
+                    f"Failed to deserialize legacy FAISS index {legacy_faiss_path}: {exc}"
+                ) from exc
+            if not isinstance(raw_index, faiss.IndexFlatIP):
+                raise CorruptVectorIndexError(
+                    f"Unexpected legacy FAISS index type {type(raw_index).__name__}."
+                )
+            if int(raw_index.d) != manifest.dimension or int(raw_index.ntotal) != manifest.unit_count:
+                raise CorruptVectorIndexError("Legacy FAISS index shape disagrees with manifest.")
+            faiss_index = raw_index
+
+        gens_dir = index_dir / _GENERATIONS_DIRNAME
+        gens_dir.mkdir(parents=True, exist_ok=True)
+        gen_id, gen_seq = cls._allocate_generation(index_dir)
+        staging_dir = gens_dir / f".migrate_{os.getpid()}_{uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
+        migrating_conn: sqlite3.Connection | None = None
+        try:
+            staged_meta_path = staging_dir / _META_DB_FILENAME
+            migrating_conn = _init_metadata_db(staged_meta_path)
+            line_count = 0
+            batch_rows: list[tuple[object, ...]] = []
+
+            try:
+                with legacy_meta_path.open("rb") as fh:
+                    for raw_line in fh:
+                        decoded = raw_line.decode("utf-8").strip()
+                        if not decoded:
+                            raise CorruptVectorIndexError("Unexpected empty line in legacy corpus_meta.jsonl.")
+                        meta = VectorChunkMetadata.model_validate_json(decoded)
+                        if meta.position != line_count:
+                            raise CorruptVectorIndexError(
+                                f"Legacy metadata position mismatch at line {line_count}: {meta.position}."
+                            )
+                        if meta.collection_id != collection_id:
+                            raise CorruptVectorIndexError(
+                                f"Cross-collection chunk {meta.chunk_id} ({meta.collection_id!r}) in legacy index."
+                            )
+                        batch_rows.append(
+                            (
+                                meta.position,
+                                meta.collection_id,
+                                meta.document_id,
+                                meta.page_number,
+                                meta.chunk_id,
+                                meta.chunk_index,
+                                meta.source_type,
+                                meta.extraction_method,
+                                int(meta.is_partial_page),
+                                meta.page_status,
+                                meta.text,
+                                meta.text_hash,
+                            )
+                        )
+                        line_count += 1
+                        if len(batch_rows) >= 256:
+                            _insert_metadata_rows(migrating_conn, batch_rows)
+                            batch_rows.clear()
+                    if batch_rows:
+                        _insert_metadata_rows(migrating_conn, batch_rows)
+            except CorruptVectorIndexError:
+                raise
+            except (OSError, UnicodeDecodeError, ValidationError, ValueError, sqlite3.IntegrityError) as exc:
+                raise CorruptVectorIndexError(
+                    f"Corrupt legacy metadata at line {line_count}: {exc}"
+                ) from exc
+
+            if line_count != manifest.unit_count:
+                raise CorruptVectorIndexError(
+                    f"Legacy metadata row count ({line_count}) disagrees with manifest ({manifest.unit_count})."
+                )
+
+            migrating_conn.close()
+            migrating_conn = None
+            _fsync_file(staged_meta_path)
+
+            metadata_sha = _sha256_file(staged_meta_path)
+            faiss_sha = cls._stage_faiss_index(
+                faiss_index,
+                staging_dir,
+                unit_count=manifest.unit_count,
+            )
+            new_manifest = cls._write_and_validate_manifest(
+                staging_dir,
+                collection_id=manifest.collection_id,
+                embedding_model=manifest.embedding_model,
+                dimension=manifest.dimension,
+                unit_count=manifest.unit_count,
+                corpus_fingerprint=manifest.corpus_fingerprint,
+                created_at=manifest.created_at,
+                updated_at=_utc_now(),
+                generation_id=gen_id,
+                metadata_sha256=metadata_sha,
+                faiss_sha256=faiss_sha,
+            )
+            built = cls(
+                collection_id=manifest.collection_id,
+                embedding_model=manifest.embedding_model,
+                dimension=manifest.dimension,
+                index_dir=index_dir,
+                corpus_fingerprint=manifest.corpus_fingerprint,
+                created_at=manifest.created_at,
+                updated_at=new_manifest.updated_at,
+                faiss_index=faiss_index,
+                unit_count=manifest.unit_count,
+            )
+            built._commit_staged_generation(
+                staging_dir,
+                gen_id=gen_id,
+                gen_seq=gen_seq,
+                manifest=new_manifest,
+                faiss_index=faiss_index,
+                remove_legacy_root_files=True,
+            )
+            return built
+        finally:
+            if migrating_conn is not None:
+                try:
+                    migrating_conn.close()
+                except sqlite3.Error:
+                    pass
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     @classmethod
     def load(
@@ -652,111 +1403,80 @@ class VectorCollectionIndex:
         expected_embedding_model: str | None = None,
         expected_dimension: int | None = None,
     ) -> VectorCollectionIndex:
-        """Load and strictly validate a collection's persisted FAISS index and metadata."""
+        """Load and validate ONLY the committed active generation (or safely migrate legacy v1)."""
         if not isinstance(collection_id, str) or not collection_id.strip():
             raise ValueError("collection_id must be a nonblank string")
 
         index_dir = collection_vector_index_dir(config, collection_id)
-        manifest_path = index_dir / _MANIFEST_FILENAME
-        meta_path = index_dir / _META_FILENAME
-        faiss_path = index_dir / _FAISS_FILENAME
-
-        if not manifest_path.is_file():
-            raise VectorIndexNotFoundError(
-                f"Vector index manifest not found for collection {collection_id!r} at {manifest_path}."
-            )
-
-        try:
-            manifest = VectorIndexManifest.model_validate_json(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
-            raise CorruptVectorIndexError(
-                f"Corrupt vector index manifest for collection {collection_id!r}: {exc}"
-            ) from exc
-
-        if manifest.format_version != VECTOR_INDEX_FORMAT_VERSION:
-            raise VectorIndexCompatibilityError(
-                f"Unsupported vector index format_version {manifest.format_version}; "
-                f"expected {VECTOR_INDEX_FORMAT_VERSION}."
-            )
-        if manifest.collection_id != collection_id:
-            raise VectorIndexCompatibilityError(
-                f"Index manifest belongs to collection {manifest.collection_id!r}, "
-                f"cannot load for {collection_id!r}."
-            )
+        active_path = index_dir / _ACTIVE_POINTER_FILENAME
+        legacy_manifest_path = index_dir / _MANIFEST_FILENAME
 
         req_model = (
             expected_embedding_model
             if expected_embedding_model is not None
             else (config.embedding_model if isinstance(config, IntelligenceConfig) else None)
         )
-        if req_model is not None and manifest.embedding_model != req_model.strip():
-            raise VectorIndexCompatibilityError(
-                f"Embedding model mismatch: persisted index uses {manifest.embedding_model!r}, "
-                f"configured model is {req_model.strip()!r}."
-            )
-
         req_dim = (
             expected_dimension
             if expected_dimension is not None
-            else (
-                resolve_embedding_dimension(
-                    req_model or manifest.embedding_model,
-                    config.embedding_dimensions if isinstance(config, IntelligenceConfig) else None,
-                )
+            else resolve_embedding_dimension(
+                req_model or "text-embedding-3-small",
+                config.embedding_dimensions if isinstance(config, IntelligenceConfig) else None,
             )
+            if req_model is not None
+            else None
         )
-        if (
-            req_dim is not None
-            and manifest.dimension > 0
-            and manifest.dimension != req_dim
-        ):
+
+        if not active_path.is_file():
+            if legacy_manifest_path.is_file():
+                return cls._migrate_legacy_v1_index(
+                    config,
+                    index_dir,
+                    collection_id,
+                    expected_embedding_model=req_model,
+                    expected_dimension=req_dim,
+                )
+            raise VectorIndexNotFoundError(
+                f"Vector index not found for collection {collection_id!r} at {index_dir}."
+            )
+
+        try:
+            pointer = ActiveGenerationPointer.model_validate_json(active_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
+            raise CorruptVectorIndexError(
+                f"Corrupt active generation pointer for collection {collection_id!r}: {exc}"
+            ) from exc
+
+        if pointer.pointer_version != VECTOR_ACTIVE_POINTER_VERSION:
             raise VectorIndexCompatibilityError(
-                f"Embedding dimension mismatch: persisted index has dimension {manifest.dimension}, "
-                f"configured dimension is {req_dim}."
+                f"Unsupported active pointer_version {pointer.pointer_version}."
+            )
+        if pointer.collection_id != collection_id:
+            raise VectorIndexCompatibilityError(
+                f"Active pointer belongs to collection {pointer.collection_id!r}, "
+                f"cannot load for {collection_id!r}."
             )
 
-        if not meta_path.is_file():
+        gen_dir = index_dir / _GENERATIONS_DIRNAME / pointer.active_generation
+        if not gen_dir.is_dir():
             raise CorruptVectorIndexError(
-                f"Incomplete vector index: missing metadata file {meta_path}."
+                f"Active generation {pointer.active_generation!r} missing at {gen_dir}."
             )
-        actual_meta_sha = _sha256_file(meta_path)
-        if actual_meta_sha != manifest.metadata_sha256:
+
+        manifest, faiss_index, meta_conn = _verify_generation_dir(
+            gen_dir,
+            collection_id=collection_id,
+            expected_embedding_model=req_model,
+            expected_dimension=req_dim,
+        )
+        if manifest.generation_id is not None and manifest.generation_id != pointer.active_generation:
+            meta_conn.close()
             raise CorruptVectorIndexError(
-                f"Metadata checksum mismatch for collection {collection_id!r}; index file may be corrupt or stale."
+                f"Generation ID mismatch between pointer ({pointer.active_generation!r}) "
+                f"and manifest ({manifest.generation_id!r})."
             )
 
-        faiss_index: faiss.IndexFlatIP | None = None
-        if manifest.unit_count > 0:
-            if not faiss_path.is_file():
-                raise CorruptVectorIndexError(
-                    f"Incomplete vector index: missing FAISS file {faiss_path}."
-                )
-            actual_faiss_sha = _sha256_file(faiss_path)
-            if actual_faiss_sha != manifest.faiss_sha256:
-                raise CorruptVectorIndexError(
-                    f"FAISS checksum mismatch for collection {collection_id!r}; index file may be corrupt."
-                )
-            try:
-                raw_index = faiss.read_index(str(faiss_path))
-            except Exception as exc:
-                raise CorruptVectorIndexError(
-                    f"Failed to deserialize FAISS index {faiss_path}: {exc}"
-                ) from exc
-            if not isinstance(raw_index, faiss.IndexFlatIP):
-                raise CorruptVectorIndexError(
-                    f"Unexpected FAISS index type {type(raw_index).__name__}; expected IndexFlatIP."
-                )
-            if int(raw_index.d) != manifest.dimension:
-                raise CorruptVectorIndexError(
-                    f"FAISS index dimension ({raw_index.d}) disagrees with manifest ({manifest.dimension})."
-                )
-            if int(raw_index.ntotal) != manifest.unit_count:
-                raise CorruptVectorIndexError(
-                    f"FAISS vector count ({raw_index.ntotal}) disagrees with manifest ({manifest.unit_count})."
-                )
-            faiss_index = raw_index
-
-        loaded = cls(
+        return cls(
             collection_id=manifest.collection_id,
             embedding_model=manifest.embedding_model,
             dimension=manifest.dimension,
@@ -765,51 +1485,13 @@ class VectorCollectionIndex:
             created_at=manifest.created_at,
             updated_at=manifest.updated_at,
             faiss_index=faiss_index,
+            unit_count=manifest.unit_count,
+            active_generation=pointer.active_generation,
+            generation_seq=pointer.generation_seq,
+            meta_conn=meta_conn,
+            meta_db_path=gen_dir / _META_DB_FILENAME,
+            readonly_committed=True,
         )
-        loaded._disk_meta_path = meta_path
-
-        seen_chunks: set[str] = set()
-        line_count = 0
-        try:
-            with meta_path.open("rb") as fh:
-                while True:
-                    offset = fh.tell()
-                    raw_line = fh.readline()
-                    if not raw_line:
-                        break
-                    decoded = raw_line.decode("utf-8").strip()
-                    if not decoded:
-                        raise CorruptVectorIndexError("Unexpected empty line inside corpus_meta.jsonl.")
-                    meta = VectorChunkMetadata.model_validate_json(decoded)
-                    if meta.position != line_count:
-                        raise CorruptVectorIndexError(
-                            f"Metadata position mismatch at line {line_count}: found position={meta.position}."
-                        )
-                    if meta.collection_id != collection_id:
-                        raise CorruptVectorIndexError(
-                            f"Cross-collection chunk {meta.chunk_id} ({meta.collection_id!r}) in index."
-                        )
-                    if meta.chunk_id in seen_chunks:
-                        raise CorruptVectorIndexError(
-                            f"Duplicate chunk_id {meta.chunk_id!r} inside persisted metadata."
-                        )
-                    seen_chunks.add(meta.chunk_id)
-                    loaded._append_metadata_state(meta, line_json=decoded, disk_offset=offset)
-                    line_count += 1
-        except CorruptVectorIndexError:
-            raise
-        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
-            raise CorruptVectorIndexError(
-                f"Corrupt metadata row at line {line_count}: {exc}"
-            ) from exc
-
-        if line_count != manifest.unit_count:
-            raise CorruptVectorIndexError(
-                f"Metadata line count ({line_count}) disagrees with manifest unit_count ({manifest.unit_count})."
-            )
-        # Restore exact persisted fingerprint without overwriting after appending lines.
-        loaded._corpus_fingerprint = manifest.corpus_fingerprint
-        return loaded
 
     @classmethod
     async def build_from_reader(
@@ -820,7 +1502,7 @@ class VectorCollectionIndex:
         *,
         batch_size: int | None = None,
     ) -> VectorCollectionIndex:
-        """Stream chunks from CollectionReader in bounded batches, build FAISS index, and persist atomically."""
+        """Stream chunks in bounded batches into an isolated generation and commit atomically."""
         collection_id = reader.collection_id
         effective_batch = batch_size if batch_size is not None else config.embedding_batch_size
         if type(effective_batch) is not int or effective_batch < 1:
@@ -833,27 +1515,16 @@ class VectorCollectionIndex:
             else KNOWN_EMBEDDING_DIMENSIONS.get(model_name, 0)
         )
         index_dir = collection_vector_index_dir(config, collection_id)
-        index_dir.mkdir(parents=True, exist_ok=True)
+        gens_dir = index_dir / _GENERATIONS_DIRNAME
+        gens_dir.mkdir(parents=True, exist_ok=True)
+        gen_id, gen_seq = cls._allocate_generation(index_dir)
+        staging_dir = gens_dir / f".staging_{os.getpid()}_{uuid4().hex[:8]}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
 
         partial_pages = _collect_partial_pages(reader)
         page_cache = _BoundedPageCache(reader)
-
-        suffix = f".build.{os.getpid()}.{uuid4().hex[:8]}"
-        tmp_meta = index_dir / f"{_META_FILENAME}{suffix}"
-        tmp_faiss = index_dir / f"{_FAISS_FILENAME}{suffix}"
-        tmp_manifest = index_dir / f"{_MANIFEST_FILENAME}{suffix}"
-
-        meta_path = index_dir / _META_FILENAME
-        faiss_path = index_dir / _FAISS_FILENAME
-        manifest_path = index_dir / _MANIFEST_FILENAME
-
-        seen_chunks: dict[str, tuple[str, str, int, int]] = {}
-        doc_ids: list[str] = []
-        page_numbers: list[int] = []
-        source_types: list[Literal["chunk", "table"]] = []
-        extraction_methods: list[str | None] = []
-        offsets: list[int] = []
-        fingerprint_hasher = hashlib.sha256()
+        staged_meta_path = staging_dir / _META_DB_FILENAME
+        meta_conn: sqlite3.Connection | None = None
 
         faiss_index: faiss.IndexFlatIP | None = (
             faiss.IndexFlatIP(expected_dim) if expected_dim > 0 else None
@@ -861,108 +1532,123 @@ class VectorCollectionIndex:
         actual_dim = expected_dim
         next_pos = 0
         now_iso = _utc_now()
+        fingerprint_hasher = hashlib.sha256()
 
         try:
-            with tmp_meta.open("wb") as out_fh:
-                for raw_batch in _batched(reader.iter_chunks(), effective_batch):
-                    unique_chunks: list[ChunkRecord] = []
-                    batch_page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
-                    batch_ext_methods: dict[tuple[str, int], str | None] = {}
+            meta_conn = _init_metadata_db(staged_meta_path)
 
-                    for chunk in raw_batch:
-                        if chunk.collection_id != collection_id:
-                            raise ValueError(
-                                f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, "
-                                f"expected {collection_id!r}."
+            for raw_batch in _batched(reader.iter_chunks(), effective_batch):
+                unique_chunks: list[ChunkRecord] = []
+                batch_seen: dict[str, tuple[str, str, int, int]] = {}
+                batch_hashes: dict[str, str] = {}
+                batch_page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
+                batch_ext_methods: dict[tuple[str, int], str | None] = {}
+
+                for chunk in raw_batch:
+                    if chunk.collection_id != collection_id:
+                        raise ValueError(
+                            f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, "
+                            f"expected {collection_id!r}."
+                        )
+                    t_hash = _sha256_text(chunk.text)
+                    sig = (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index)
+
+                    existing_sig = batch_seen.get(chunk.chunk_id)
+                    if existing_sig is None:
+                        row = meta_conn.execute(
+                            "SELECT text_hash, document_id, page_number, chunk_index FROM chunk_metadata WHERE chunk_id = ?",
+                            (chunk.chunk_id,),
+                        ).fetchone()
+                        if row is not None:
+                            existing_sig = (str(row[0]), str(row[1]), int(row[2]), int(row[3]))
+
+                    if existing_sig is not None:
+                        if existing_sig == sig:
+                            continue
+                        raise VectorIndexConflictError(
+                            f"Conflicting duplicate chunk_id {chunk.chunk_id!r} in collection {collection_id!r}."
+                        )
+
+                    batch_seen[chunk.chunk_id] = sig
+                    batch_hashes[chunk.chunk_id] = t_hash
+                    unique_chunks.append(chunk)
+
+                    page_key = (chunk.document_id, chunk.page_number)
+                    if page_key not in batch_page_statuses:
+                        page_rec = page_cache.get(chunk.document_id, chunk.page_number)
+                        if page_rec is None:
+                            logger.warning(
+                                "Missing source PageRecord for (%s, %s, p.%s) during indexing.",
+                                collection_id,
+                                chunk.document_id,
+                                chunk.page_number,
                             )
-                        t_hash = _sha256_text(chunk.text)
-                        sig = (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index)
-                        existing_sig = seen_chunks.get(chunk.chunk_id)
-                        if existing_sig is not None:
-                            if existing_sig == sig:
-                                continue
-                            raise VectorIndexConflictError(
-                                f"Conflicting duplicate chunk_id {chunk.chunk_id!r} in collection {collection_id!r}."
-                            )
-                        seen_chunks[chunk.chunk_id] = sig
-                        unique_chunks.append(chunk)
+                            batch_page_statuses[page_key] = "missing"
+                            batch_ext_methods[page_key] = None
+                        else:
+                            batch_page_statuses[page_key] = page_rec.status
+                            batch_ext_methods[page_key] = page_rec.extraction_method
 
-                        page_key = (chunk.document_id, chunk.page_number)
-                        if page_key not in batch_page_statuses:
-                            page_rec = page_cache.get(chunk.document_id, chunk.page_number)
-                            if page_rec is None:
-                                logger.warning(
-                                    "Missing source PageRecord for (%s, %s, p.%s) during indexing.",
-                                    collection_id,
-                                    chunk.document_id,
-                                    chunk.page_number,
-                                )
-                                batch_page_statuses[page_key] = "missing"
-                                batch_ext_methods[page_key] = None
-                            else:
-                                batch_page_statuses[page_key] = page_rec.status
-                                batch_ext_methods[page_key] = page_rec.extraction_method
+                if not unique_chunks:
+                    continue
 
-                    if not unique_chunks:
-                        continue
-
-                    emb_result = await embedding_service.embed_texts(
-                        [c.text for c in unique_chunks],
-                        collection_id=collection_id,
-                        operation="embeddings",
+                emb_result = await embedding_service.embed_texts(
+                    [c.text for c in unique_chunks],
+                    collection_id=collection_id,
+                    operation="embeddings",
+                )
+                if emb_result.vectors.shape[0] != len(unique_chunks):
+                    raise VectorIndexError(
+                        f"Embedding service returned {emb_result.vectors.shape[0]} vectors "
+                        f"for {len(unique_chunks)} chunks."
                     )
-                    if emb_result.vectors.shape[0] != len(unique_chunks):
-                        raise VectorIndexError(
-                            f"Embedding service returned {emb_result.vectors.shape[0]} vectors "
-                            f"for {len(unique_chunks)} chunks."
-                        )
 
-                    if actual_dim == 0:
-                        actual_dim = emb_result.dimension
-                        faiss_index = faiss.IndexFlatIP(actual_dim)
-                    elif emb_result.dimension != actual_dim:
-                        raise VectorIndexCompatibilityError(
-                            f"Embedding dimension mismatch while building index: "
-                            f"expected {actual_dim}, got {emb_result.dimension}."
-                        )
-                    elif faiss_index is None:
-                        faiss_index = faiss.IndexFlatIP(actual_dim)
+                if actual_dim == 0:
+                    actual_dim = emb_result.dimension
+                    faiss_index = faiss.IndexFlatIP(actual_dim)
+                elif emb_result.dimension != actual_dim:
+                    raise VectorIndexCompatibilityError(
+                        f"Embedding dimension mismatch while building index: "
+                        f"expected {actual_dim}, got {emb_result.dimension}."
+                    )
+                elif faiss_index is None:
+                    faiss_index = faiss.IndexFlatIP(actual_dim)
 
-                    faiss_index.add(np.ascontiguousarray(emb_result.vectors, dtype=np.float32))
-
-                    for chunk in unique_chunks:
-                        t_hash = seen_chunks[chunk.chunk_id][0]
-                        page_key = (chunk.document_id, chunk.page_number)
-                        meta = VectorChunkMetadata(
-                            position=next_pos,
-                            collection_id=chunk.collection_id,
-                            document_id=chunk.document_id,
-                            page_number=chunk.page_number,
-                            chunk_id=chunk.chunk_id,
-                            chunk_index=chunk.chunk_index,
-                            source_type="chunk",
-                            extraction_method=batch_ext_methods.get(page_key),
-                            is_partial_page=(page_key in partial_pages),
-                            page_status=batch_page_statuses.get(page_key, "processed"),
-                            text=chunk.text,
-                            text_hash=t_hash,
+                db_rows: list[tuple[object, ...]] = []
+                fp_lines: list[str] = []
+                for chunk in unique_chunks:
+                    t_hash = batch_hashes[chunk.chunk_id]
+                    page_key = (chunk.document_id, chunk.page_number)
+                    db_rows.append(
+                        (
+                            next_pos,
+                            chunk.collection_id,
+                            chunk.document_id,
+                            chunk.page_number,
+                            chunk.chunk_id,
+                            chunk.chunk_index,
+                            "chunk",
+                            batch_ext_methods.get(page_key),
+                            int(page_key in partial_pages),
+                            batch_page_statuses.get(page_key, "processed"),
+                            chunk.text,
+                            t_hash,
                         )
-                        encoded = (meta.model_dump_json() + "\n").encode("utf-8")
-                        offsets.append(out_fh.tell())
-                        out_fh.write(encoded)
+                    )
+                    fp_lines.append(
+                        f"{chunk.chunk_id}\t{chunk.document_id}\t{chunk.page_number}\t"
+                        f"{chunk.chunk_index}\t{t_hash}\n"
+                    )
+                    next_pos += 1
 
-                        doc_ids.append(meta.document_id)
-                        page_numbers.append(meta.page_number)
-                        source_types.append(meta.source_type)
-                        extraction_methods.append(meta.extraction_method)
-                        fingerprint_hasher.update(
-                            (
-                                f"{meta.chunk_id}\t{meta.document_id}\t{meta.page_number}\t"
-                                f"{meta.chunk_index}\t{meta.text_hash}\n"
-                            ).encode("utf-8")
-                        )
-                        next_pos += 1
-                out_fh.flush()
+                _insert_metadata_rows(meta_conn, db_rows)
+                faiss_index.add(np.ascontiguousarray(emb_result.vectors, dtype=np.float32))
+                for line in fp_lines:
+                    fingerprint_hasher.update(line.encode("utf-8"))
+
+            meta_conn.close()
+            meta_conn = None
+            _fsync_file(staged_meta_path)
 
             unit_count = next_pos
             corpus_fp = (
@@ -970,15 +1656,14 @@ class VectorCollectionIndex:
                 if unit_count == 0
                 else fingerprint_hasher.hexdigest()
             )
-            metadata_sha = _sha256_file(tmp_meta)
-            faiss_sha: str | None = None
-            if unit_count > 0:
-                assert faiss_index is not None
-                faiss.write_index(faiss_index, str(tmp_faiss))
-                faiss_sha = _sha256_file(tmp_faiss)
-
-            manifest = VectorIndexManifest(
-                format_version=VECTOR_INDEX_FORMAT_VERSION,
+            metadata_sha = _sha256_file(staged_meta_path)
+            faiss_sha = cls._stage_faiss_index(
+                faiss_index,
+                staging_dir,
+                unit_count=unit_count,
+            )
+            manifest = cls._write_and_validate_manifest(
+                staging_dir,
                 collection_id=collection_id,
                 embedding_model=model_name,
                 dimension=actual_dim,
@@ -986,17 +1671,10 @@ class VectorCollectionIndex:
                 corpus_fingerprint=corpus_fp,
                 created_at=now_iso,
                 updated_at=now_iso,
+                generation_id=gen_id,
                 metadata_sha256=metadata_sha,
                 faiss_sha256=faiss_sha,
             )
-            tmp_manifest.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-
-            os.replace(tmp_meta, meta_path)
-            if unit_count > 0:
-                os.replace(tmp_faiss, faiss_path)
-            elif faiss_path.exists():
-                faiss_path.unlink()
-            os.replace(tmp_manifest, manifest_path)
 
             built = cls(
                 collection_id=collection_id,
@@ -1007,23 +1685,25 @@ class VectorCollectionIndex:
                 created_at=now_iso,
                 updated_at=now_iso,
                 faiss_index=(faiss_index if unit_count > 0 else None),
+                unit_count=unit_count,
             )
-            built._disk_meta_path = meta_path
-            built._disk_offsets = offsets
-            built._doc_ids = doc_ids
-            built._page_numbers = page_numbers
-            built._source_types = source_types
-            built._extraction_methods = extraction_methods
-            built._chunk_identity = seen_chunks
-            built._fingerprint_hasher = fingerprint_hasher
+            built._commit_staged_generation(
+                staging_dir,
+                gen_id=gen_id,
+                gen_seq=gen_seq,
+                manifest=manifest,
+                faiss_index=(faiss_index if unit_count > 0 else None),
+                remove_legacy_root_files=True,
+            )
             return built
         finally:
-            for tmp in (tmp_meta, tmp_faiss, tmp_manifest):
-                if tmp.exists():
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
+            if meta_conn is not None:
+                try:
+                    meta_conn.close()
+                except sqlite3.Error:
+                    pass
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     @classmethod
     async def update_from_reader(
@@ -1035,7 +1715,7 @@ class VectorCollectionIndex:
         batch_size: int | None = None,
         force_rebuild: bool = False,
     ) -> VectorCollectionIndex:
-        """Incrementally append new chunks or rebuild when existing chunks changed or force_rebuild=True."""
+        """Incrementally append net-new chunks in a new generation or rebuild cleanly when needed."""
         collection_id = reader.collection_id
         if force_rebuild or not cls.exists(config, collection_id):
             return await cls.build_from_reader(
@@ -1052,44 +1732,82 @@ class VectorCollectionIndex:
             expected_dimension=embedding_service.expected_dimension,
         )
 
-        # Lightweight streaming verification pass over live chunk identities & hashes (no chunk text kept).
-        seen_live: dict[str, tuple[str, str, int, int]] = {}
+        # Disk-backed verification table avoids keeping N chunk_id strings in Python RAM.
+        verify_temp_dir = tempfile.mkdtemp(prefix="ledis_vec_verify_")
+        verify_conn: sqlite3.Connection | None = None
         live_hasher = hashlib.sha256()
         live_count = 0
+        matched_existing = 0
         has_new_chunks = False
         needs_full_rebuild = False
 
-        for chunk in reader.iter_chunks():
-            if chunk.collection_id != collection_id:
-                raise ValueError(
-                    f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, expected {collection_id!r}."
+        try:
+            verify_conn = _connect_sqlite(Path(verify_temp_dir) / "verify.sqlite3", read_only=False)
+            verify_conn.executescript(_TEMP_SEEN_SCHEMA)
+            verify_conn.execute("BEGIN IMMEDIATE")
+
+            for chunk in reader.iter_chunks():
+                if chunk.collection_id != collection_id:
+                    raise ValueError(
+                        f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, expected {collection_id!r}."
+                    )
+                t_hash = _sha256_text(chunk.text)
+                seen_row = verify_conn.execute(
+                    "SELECT text_hash, document_id, page_number, chunk_index FROM seen_live WHERE chunk_id = ?",
+                    (chunk.chunk_id,),
+                ).fetchone()
+                if seen_row is not None:
+                    if (str(seen_row[0]), str(seen_row[1]), int(seen_row[2]), int(seen_row[3])) != (
+                        t_hash,
+                        chunk.document_id,
+                        chunk.page_number,
+                        chunk.chunk_index,
+                    ):
+                        needs_full_rebuild = True
+                        break
+                    continue
+
+                verify_conn.execute(
+                    "INSERT INTO seen_live (chunk_id, text_hash, document_id, page_number, chunk_index) VALUES (?, ?, ?, ?, ?)",
+                    (chunk.chunk_id, t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index),
                 )
-            t_hash = _sha256_text(chunk.text)
-            sig = (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index)
-            if chunk.chunk_id in seen_live:
-                if seen_live[chunk.chunk_id] != sig:
+                live_count += 1
+                live_hasher.update(
+                    (
+                        f"{chunk.chunk_id}\t{chunk.document_id}\t{chunk.page_number}\t"
+                        f"{chunk.chunk_index}\t{t_hash}\n"
+                    ).encode("utf-8")
+                )
+                old_sig = existing._lookup_chunk_signature(chunk.chunk_id)
+                if old_sig is None:
+                    has_new_chunks = True
+                elif old_sig != (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index):
                     needs_full_rebuild = True
                     break
-                continue
-            seen_live[chunk.chunk_id] = sig
-            live_count += 1
-            live_hasher.update(
-                (
-                    f"{chunk.chunk_id}\t{chunk.document_id}\t{chunk.page_number}\t"
-                    f"{chunk.chunk_index}\t{t_hash}\n"
-                ).encode("utf-8")
-            )
-            old_sig = existing._chunk_identity.get(chunk.chunk_id)
-            if old_sig is None:
-                has_new_chunks = True
-            elif old_sig != sig:
-                needs_full_rebuild = True
-                break
+                else:
+                    matched_existing += 1
 
-        if not needs_full_rebuild and not set(existing._chunk_identity).issubset(seen_live):
+            verify_conn.commit()
+        except Exception:
+            if verify_conn is not None:
+                try:
+                    verify_conn.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            if verify_conn is not None:
+                try:
+                    verify_conn.close()
+                except sqlite3.Error:
+                    pass
+            shutil.rmtree(verify_temp_dir, ignore_errors=True)
+
+        if not needs_full_rebuild and matched_existing != existing.unit_count:
             needs_full_rebuild = True
 
         if needs_full_rebuild:
+            existing.close()
             return await cls.build_from_reader(
                 reader,
                 embedding_service,
@@ -1103,27 +1821,37 @@ class VectorCollectionIndex:
         if not has_new_chunks:
             return existing
 
+        # Append only unseen chunks into a staged copy-on-write clone, never mutating active generation.
         effective_batch = batch_size if batch_size is not None else config.embedding_batch_size
         partial_pages = _collect_partial_pages(reader)
         page_cache = _BoundedPageCache(reader)
 
         def _iter_new_chunks() -> Iterator[ChunkRecord]:
-            streamed_new: set[str] = set()
             for chunk in reader.iter_chunks():
-                if existing.has_chunk(chunk.chunk_id) or chunk.chunk_id in streamed_new:
+                if existing.has_chunk(chunk.chunk_id):
                     continue
-                streamed_new.add(chunk.chunk_id)
                 yield chunk
 
         for new_batch in _batched(_iter_new_chunks(), effective_batch):
+            # Deduplicate repeated chunk_id within same reader stream before calling embed_texts.
+            deduped_batch: list[ChunkRecord] = []
+            seen_batch_ids: set[str] = set()
+            for chunk in new_batch:
+                if existing.has_chunk(chunk.chunk_id) or chunk.chunk_id in seen_batch_ids:
+                    continue
+                seen_batch_ids.add(chunk.chunk_id)
+                deduped_batch.append(chunk)
+            if not deduped_batch:
+                continue
+
             emb_result = await embedding_service.embed_texts(
-                [c.text for c in new_batch],
+                [c.text for c in deduped_batch],
                 collection_id=collection_id,
                 operation="embeddings",
             )
             page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
             ext_methods: dict[tuple[str, int], str | None] = {}
-            for chunk in new_batch:
+            for chunk in deduped_batch:
                 page_key = (chunk.document_id, chunk.page_number)
                 if page_key not in page_statuses:
                     page_rec = page_cache.get(chunk.document_id, chunk.page_number)
@@ -1134,7 +1862,7 @@ class VectorCollectionIndex:
                         page_statuses[page_key] = page_rec.status
                         ext_methods[page_key] = page_rec.extraction_method
             existing.add_embeddings(
-                new_batch,
+                deduped_batch,
                 emb_result.vectors,
                 page_statuses=page_statuses,
                 extraction_methods=ext_methods,
@@ -1142,6 +1870,7 @@ class VectorCollectionIndex:
             )
 
         existing._corpus_fingerprint = live_fingerprint
+        existing._needs_fingerprint_recompute = False
         existing.save()
         return existing
 

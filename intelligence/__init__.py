@@ -47,7 +47,10 @@ from intelligence.schemas import (
     VerificationOutcome,
 )
 from intelligence.vector_index import (
+    LEGACY_VECTOR_INDEX_FORMAT_VERSION,
+    VECTOR_ACTIVE_POINTER_VERSION,
     VECTOR_INDEX_FORMAT_VERSION,
+    ActiveGenerationPointer,
     AddEmbeddingsResult,
     CorruptVectorIndexError,
     VectorChunkMetadata,
@@ -91,6 +94,8 @@ __all__ = [
     "DocumentDisplayInfo",
     "DocumentSummary",
     "KNOWN_EMBEDDING_DIMENSIONS",
+    "LEGACY_VECTOR_INDEX_FORMAT_VERSION",
+    "ActiveGenerationPointer",
     "AddEmbeddingsResult",
     "EmbeddedChunkBatch",
     "EmbeddingBatchResult",
@@ -122,6 +127,7 @@ __all__ = [
     "RetrievedEvidence",
     "SummaryClaim",
     "TokenUsage",
+    "VECTOR_ACTIVE_POINTER_VERSION",
     "VECTOR_INDEX_FORMAT_VERSION",
     "VectorChunkMetadata",
     "VectorCollectionIndex",

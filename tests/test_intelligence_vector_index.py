@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import shutil
+import sqlite3
+import tracemalloc
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
@@ -20,8 +23,11 @@ from intelligence.config import IntelligenceConfig
 from intelligence.embeddings import EmbeddedChunkBatch, EmbeddingBatchResult, OpenAIEmbeddingService
 from intelligence.schemas import RetrievalFilter, VectorSearchHit
 from intelligence.vector_index import (
+    LEGACY_VECTOR_INDEX_FORMAT_VERSION,
     VECTOR_INDEX_FORMAT_VERSION,
+    ActiveGenerationPointer,
     CorruptVectorIndexError,
+    VectorChunkMetadata,
     VectorCollectionIndex,
     VectorIndexCompatibilityError,
     VectorIndexConflictError,
@@ -285,27 +291,30 @@ def test_save_load_roundtrip_corruption_tampering_and_compatibility(tmp_path):
     c_idx = VectorCollectionIndex.create_empty(cfg_corrupt, "col_bad")
     c_idx.add_embeddings([c_bad_chunk], np.vstack([_deterministic_vec(c_bad_chunk.text)]))
     c_dir = c_idx.save()
+    assert c_idx.active_generation is not None
+    gen_dir = c_dir / "generations" / c_idx.active_generation
+    c_idx.close()
 
-    meta_path = c_dir / "corpus_meta.jsonl"
-    original_meta = meta_path.read_text(encoding="utf-8")
-    meta_path.write_text(original_meta + '{"corrupt": true}\n', encoding="utf-8")
+    meta_path = gen_dir / "metadata.sqlite3"
+    original_meta_bytes = meta_path.read_bytes()
+    meta_path.write_bytes(original_meta_bytes + b"CORRUPTED_TRAILING_BYTES")
     with pytest.raises(CorruptVectorIndexError, match="checksum mismatch"):
         VectorCollectionIndex.load(cfg_corrupt, "col_bad")
 
     # Restore valid metadata, tamper FAISS file bytes
-    meta_path.write_text(original_meta, encoding="utf-8")
-    faiss_path = c_dir / "vector.faiss"
+    meta_path.write_bytes(original_meta_bytes)
+    faiss_path = gen_dir / "vector.faiss"
     faiss_path.write_bytes(b"NOT_A_VALID_FAISS_INDEX")
     with pytest.raises(CorruptVectorIndexError, match="checksum mismatch"):
         VectorCollectionIndex.load(cfg_corrupt, "col_bad")
 
-    # Corrupt manifest JSON
-    manifest_path = c_dir / "manifest.json"
+    # Corrupt active generation manifest JSON
+    manifest_path = gen_dir / "manifest.json"
     manifest_path.write_text("{broken json", encoding="utf-8")
     with pytest.raises(CorruptVectorIndexError, match="Corrupt vector index manifest"):
         VectorCollectionIndex.load(cfg_corrupt, "col_bad")
 
-    # Incompatible format_version
+    # Incompatible format_version in active generation manifest
     bad_manifest = VectorIndexManifest(
         format_version=VECTOR_INDEX_FORMAT_VERSION + 99,
         collection_id="col_bad",
@@ -317,9 +326,15 @@ def test_save_load_roundtrip_corruption_tampering_and_compatibility(tmp_path):
         updated_at=c_idx.updated_at,
         metadata_sha256="a" * 64,
         faiss_sha256="b" * 64,
+        generation_id=c_idx.active_generation,
     )
     manifest_path.write_text(bad_manifest.model_dump_json(), encoding="utf-8")
     with pytest.raises(VectorIndexCompatibilityError, match="format_version"):
+        VectorCollectionIndex.load(cfg_corrupt, "col_bad")
+
+    # Corrupt active.json pointer
+    (c_dir / "active.json").write_text("{bad pointer", encoding="utf-8")
+    with pytest.raises(CorruptVectorIndexError, match="Corrupt active generation pointer"):
         VectorCollectionIndex.load(cfg_corrupt, "col_bad")
 
 
@@ -517,3 +532,423 @@ def test_streaming_build_partial_missing_pages_empty_and_incremental_updates(tmp
     lit_hits = updated.search(_deterministic_vec("litigation"), top_k=1)
     assert lit_hits[0].chunk_id == "chk_a2_0"
     assert lit_hits[0].page_number == 2
+
+
+def test_b211_crash_safe_persistence_failure_injection_suite(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path, embedding_model="test-embed-4d", embedding_dimensions=4, batch_size=2)
+    c1 = _chunk("col_crash", "d1", 1, "chk_1", 0, "Revenue FY2024 was INR 1,000 crore.")
+    c2 = _chunk("col_crash", "d1", 2, "chk_2", 0, "Debt covenant leverage <= 2.5x.")
+
+    # Commit Generation 1 cleanly
+    idx = VectorCollectionIndex.create_empty(cfg, "col_crash")
+    idx.add_embeddings([c1, c2], np.vstack([_deterministic_vec(c1.text), _deterministic_vec(c2.text)]))
+    col_dir = idx.save()
+    gen1 = idx.active_generation
+    assert gen1 is not None
+    idx.close()
+
+    def _assert_gen1_intact():
+        reloaded = VectorCollectionIndex.load(cfg, "col_crash")
+        assert reloaded.active_generation == gen1
+        assert reloaded.unit_count == 2
+        hits = reloaded.search(_deterministic_vec("revenue"), top_k=2)
+        assert hits[0].chunk_id == "chk_1"
+        reloaded.close()
+
+    def _attempt_gen2_save():
+        cand = VectorCollectionIndex.load(cfg, "col_crash")
+        c3 = _chunk("col_crash", "d2", 1, "chk_3", 0, "Litigation reserve USD 5M.")
+        cand.add_embeddings([c3], np.vstack([_deterministic_vec(c3.text)]))
+        try:
+            cand.save()
+        finally:
+            cand.close()
+
+    # 1) Metadata generation fails -> gen 1 untouched
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VectorCollectionIndex,
+            "_stage_metadata_db",
+            classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(OSError("disk full staging metadata"))),
+        )
+        with pytest.raises(OSError, match="disk full staging metadata"):
+            _attempt_gen2_save()
+    _assert_gen1_intact()
+
+    # 2) FAISS serialization fails -> gen 1 untouched
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VectorCollectionIndex,
+            "_stage_faiss_index",
+            classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(RuntimeError("faiss write failure"))),
+        )
+        with pytest.raises(RuntimeError, match="faiss write failure"):
+            _attempt_gen2_save()
+    _assert_gen1_intact()
+
+    # 3) Manifest generation fails -> gen 1 untouched
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VectorCollectionIndex,
+            "_write_and_validate_manifest",
+            classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(OSError("manifest write failed"))),
+        )
+        with pytest.raises(OSError, match="manifest write failed"):
+            _attempt_gen2_save()
+    _assert_gen1_intact()
+
+    # 4) Pre-activation checksum validation fails -> raises CorruptVectorIndexError & gen 1 untouched
+    import intelligence.vector_index as vi_mod
+
+    orig_sha_file = vi_mod._sha256_file
+    with monkeypatch.context() as mp:
+        faiss_staging_calls = 0
+
+        def bad_verify_sha(path):
+            nonlocal faiss_staging_calls
+            if ".staging_" in str(path) and path.name == "vector.faiss":
+                faiss_staging_calls += 1
+                if faiss_staging_calls == 2:
+                    return "0" * 64
+            return orig_sha_file(path)
+
+        mp.setattr(vi_mod, "_sha256_file", bad_verify_sha)
+        with pytest.raises(CorruptVectorIndexError, match="checksum mismatch"):
+            _attempt_gen2_save()
+    _assert_gen1_intact()
+
+    # 5) Incomplete/uncommitted generation left on disk is ignored by load()
+    orphan_gen = col_dir / "generations" / "gen_000099_orphan"
+    orphan_gen.mkdir(parents=True, exist_ok=True)
+    (orphan_gen / "manifest.json").write_text("{incomplete", encoding="utf-8")
+    orphan_stage = col_dir / "generations" / ".staging_crash_abcd"
+    orphan_stage.mkdir(parents=True, exist_ok=True)
+    (orphan_stage / "vector.faiss").write_bytes(b"partial")
+    _assert_gen1_intact()
+
+    # 6) Crash during active-pointer replacement -> gen 1 untouched
+    orig_replace = os.replace
+    with monkeypatch.context() as mp:
+        def fail_pointer_replace(src, dst):
+            if str(dst).endswith("active.json"):
+                raise OSError("power loss during pointer os.replace")
+            return orig_replace(src, dst)
+
+        mp.setattr(vi_mod.os, "replace", fail_pointer_replace)
+        with pytest.raises(OSError, match="power loss"):
+            _attempt_gen2_save()
+    _assert_gen1_intact()
+
+    # 7) Cleanup fails AFTER successful commit -> new generation commits cleanly, active dir preserved
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VectorCollectionIndex,
+            "_cleanup_obsolete_generations",
+            classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(PermissionError("cleanup denied"))),
+        )
+        idx_gen2 = VectorCollectionIndex.load(cfg, "col_crash")
+        c3 = _chunk("col_crash", "d2", 1, "chk_3", 0, "Litigation reserve USD 5M.")
+        idx_gen2.add_embeddings([c3], np.vstack([_deterministic_vec(c3.text)]))
+        idx_gen2.save()
+        gen2 = idx_gen2.active_generation
+        assert gen2 is not None and gen2 != gen1
+        idx_gen2.close()
+
+    # Crash immediately after commit (old gen dir still present) -> load() strictly loads gen 2!
+    assert (col_dir / "generations" / gen1).is_dir()
+    assert (col_dir / "generations" / gen2).is_dir()
+    loaded_gen2 = VectorCollectionIndex.load(cfg, "col_crash")
+    assert loaded_gen2.active_generation == gen2
+    assert loaded_gen2.unit_count == 3
+    assert loaded_gen2.search(_deterministic_vec("litigation"), top_k=1)[0].chunk_id == "chk_3"
+    loaded_gen2.close()
+
+    # Next successful save cleans up obsolete gen1 without ever removing active gen3
+    idx_gen3 = VectorCollectionIndex.load(cfg, "col_crash")
+    c4 = _chunk("col_crash", "d2", 2, "chk_4", 0, "EBITDA margin 28%.")
+    idx_gen3.add_embeddings([c4], np.vstack([_deterministic_vec(c4.text)]))
+    idx_gen3.save()
+    gen3 = idx_gen3.active_generation
+    idx_gen3.close()
+    assert gen3 is not None
+    assert not (col_dir / "generations" / gen1).exists()
+    assert not (col_dir / "generations" / gen2).exists()
+    assert (col_dir / "generations" / gen3).is_dir()
+
+    # 8) Corrupt active generation raises explicit error (never falls back)
+    shutil.rmtree(col_dir / "generations" / gen3)
+    with pytest.raises(CorruptVectorIndexError, match="missing"):
+        VectorCollectionIndex.load(cfg, "col_crash")
+
+
+def test_b211_legacy_v1_migration_and_failure_safety(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path, embedding_model="legacy-model-4d", embedding_dimensions=4)
+    col_id = "col_legacy_v1"
+    col_dir = collection_vector_index_dir(cfg, col_id)
+    col_dir.mkdir(parents=True, exist_ok=True)
+
+    c1 = _chunk(col_id, "doc_leg", 1, "leg_chk_1", 0, "Legacy FY2023 revenue 900 crore.")
+    c2 = _chunk(col_id, "doc_leg", 4, "leg_chk_2", 1, "Legacy debt covenant 1.5x.")
+    vecs = np.vstack([_deterministic_vec(c1.text), _deterministic_vec(c2.text)]).astype(np.float32)
+
+    faiss_idx = faiss.IndexFlatIP(4)
+    faiss_idx.add(vecs)
+    legacy_faiss = col_dir / "vector.faiss"
+    faiss.write_index(faiss_idx, str(legacy_faiss))
+    faiss_sha = hashlib.sha256(legacy_faiss.read_bytes()).hexdigest()
+
+    meta_rows = [
+        VectorChunkMetadata(
+            position=0,
+            collection_id=col_id,
+            document_id=c1.document_id,
+            page_number=c1.page_number,
+            chunk_id=c1.chunk_id,
+            chunk_index=c1.chunk_index,
+            source_type="chunk",
+            extraction_method="native",
+            is_partial_page=False,
+            page_status="processed",
+            text=c1.text,
+            text_hash=hashlib.sha256(c1.text.encode("utf-8")).hexdigest(),
+        ),
+        VectorChunkMetadata(
+            position=1,
+            collection_id=col_id,
+            document_id=c2.document_id,
+            page_number=c2.page_number,
+            chunk_id=c2.chunk_id,
+            chunk_index=c2.chunk_index,
+            source_type="chunk",
+            extraction_method="ocr",
+            is_partial_page=True,
+            page_status="processed",
+            text=c2.text,
+            text_hash=hashlib.sha256(c2.text.encode("utf-8")).hexdigest(),
+        ),
+    ]
+    legacy_meta = col_dir / "corpus_meta.jsonl"
+    legacy_meta.write_text("".join(m.model_dump_json() + "\n" for m in meta_rows), encoding="utf-8")
+    meta_sha = hashlib.sha256(legacy_meta.read_bytes()).hexdigest()
+
+    legacy_manifest = VectorIndexManifest(
+        format_version=LEGACY_VECTOR_INDEX_FORMAT_VERSION,
+        collection_id=col_id,
+        embedding_model="legacy-model-4d",
+        dimension=4,
+        unit_count=2,
+        corpus_fingerprint="legacy-fp-1",
+        created_at="2026-12-16T00:00:00+00:00",
+        updated_at="2026-12-16T00:00:00+00:00",
+        metadata_sha256=meta_sha,
+        faiss_sha256=faiss_sha,
+        metadata_format="jsonl",
+    )
+    (col_dir / "manifest.json").write_text(legacy_manifest.model_dump_json(indent=2), encoding="utf-8")
+
+    # 1) Failed migration leaves ALL original legacy v1 files intact and usable
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VectorCollectionIndex,
+            "_commit_active_pointer",
+            classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(OSError("migration commit interrupted"))),
+        )
+        with pytest.raises(OSError, match="migration commit interrupted"):
+            VectorCollectionIndex.load(cfg, col_id)
+    assert (col_dir / "manifest.json").is_file()
+    assert (col_dir / "corpus_meta.jsonl").is_file()
+    assert (col_dir / "vector.faiss").is_file()
+    assert not (col_dir / "active.json").exists()
+
+    # 2) Incompatible model rejects migration cleanly without touching legacy files
+    wrong_model_cfg = _make_config(tmp_path, embedding_model="different-model", embedding_dimensions=4)
+    with pytest.raises(VectorIndexCompatibilityError, match="Embedding model mismatch"):
+        VectorCollectionIndex.load(wrong_model_cfg, col_id)
+    assert (col_dir / "manifest.json").is_file()
+
+    # 3) Successful migration creates committed v2 generation, cleans legacy root files, preserves search
+    migrated = VectorCollectionIndex.load(cfg, col_id)
+    assert (col_dir / "active.json").is_file()
+    assert not (col_dir / "manifest.json").exists()
+    assert not (col_dir / "corpus_meta.jsonl").exists()
+    assert migrated.unit_count == 2
+    hits = migrated.search(_deterministic_vec("debt covenant"), top_k=2)
+    assert hits[0].chunk_id == "leg_chk_2"
+    assert hits[0].page_number == 4
+    assert hits[0].is_partial_page is True
+    assert hits[0].extraction_method == "ocr"
+    migrated.close()
+
+    # Subsequent loads read committed v2 generation directly
+    reloaded = VectorCollectionIndex.load(cfg, col_id)
+    assert reloaded.unit_count == 2
+    reloaded.close()
+
+
+def test_b211_scalability_memory_metadata_and_incremental_replace_delete(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path, embedding_model="test-embed-4d", embedding_dimensions=4, batch_size=16)
+    repo = SqliteRepository(cfg.core)
+
+    total_docs = 5
+    pages_per_doc = 10
+    chunks_per_page = 6  # 300 chunks total across 50 pages
+    docs = [
+        DocumentRecord(
+            collection_id="col_scale",
+            document_id=f"doc_{d}",
+            source_path=f"doc_{d}.pdf",
+            page_count=pages_per_doc,
+        )
+        for d in range(total_docs)
+    ]
+    repo.register_collection("col_scale", documents=docs)
+
+    bundles: list[PageBundle] = []
+    for d in range(total_docs):
+        for p in range(1, pages_per_doc + 1):
+            page = PageRecord(
+                collection_id="col_scale",
+                document_id=f"doc_{d}",
+                page_number=p,
+                status="processed",
+                text=f"Doc {d} Page {p} financial revenue metrics and covenants.",
+                extraction_method=("native" if p % 2 == 0 else "ocr"),
+            )
+            p_chunks = tuple(
+                _chunk(
+                    "col_scale",
+                    f"doc_{d}",
+                    p,
+                    f"chk_d{d}_p{p}_{c}",
+                    c,
+                    f"Doc {d} Page {p} Chunk {c} {'revenue' if c == 0 else 'covenant'} detail.",
+                )
+                for c in range(chunks_per_page)
+            )
+            bundles.append(PageBundle(page=page, chunks=p_chunks))
+    repo.replace_page_bundles(bundles)
+    real_reader = SqliteCollectionReader("col_scale", config=cfg.core)
+
+    # Probe reader verifies bounded pull during build_from_reader
+    yielded = 0
+
+    class _ScaleProbeReader:
+        @property
+        def collection_id(self) -> str:
+            return real_reader.collection_id
+
+        def iter_documents(self):
+            return real_reader.iter_documents()
+
+        def iter_pages(self, *, document_id: str | None = None):
+            return real_reader.iter_pages(document_id=document_id)
+
+        def get_page(self, document_id: str, page_number: int) -> PageRecord:
+            return real_reader.get_page(document_id, page_number)
+
+        def iter_tables(self, *, document_id: str | None = None):
+            return real_reader.iter_tables(document_id=document_id)
+
+        def iter_facts(self, *, document_id: str | None = None):
+            return real_reader.iter_facts(document_id=document_id)
+
+        def iter_errors(self):
+            return real_reader.iter_errors()
+
+        def get_coverage(self):
+            return real_reader.get_coverage()
+
+        def iter_chunks(self, *, document_id: str | None = None) -> Iterator[ChunkRecord]:
+            nonlocal yielded
+            for chunk in real_reader.iter_chunks(document_id=document_id):
+                yielded += 1
+                yield chunk
+
+    pull_snapshots: list[int] = []
+
+    class _ScaleStub(_StubEmbeddingService):
+        async def embed_texts(self, texts, *, collection_id=None, operation="embeddings"):
+            pull_snapshots.append(yielded)
+            return await super().embed_texts(texts, collection_id=collection_id, operation=operation)
+
+    built = asyncio.run(
+        VectorCollectionIndex.build_from_reader(_ScaleProbeReader(), _ScaleStub(), cfg, batch_size=16)
+    )
+    assert built.unit_count == 300
+    assert pull_snapshots[0] == 16
+    assert pull_snapshots[1] == 32
+    assert not hasattr(built, "_doc_ids")
+    assert not hasattr(built, "_chunk_identity")
+    assert not hasattr(built, "_disk_offsets")
+    built.close()
+
+    # Load does NOT parse any VectorChunkMetadata JSON objects in Python!
+    parse_calls = 0
+    orig_validate_json = VectorChunkMetadata.model_validate_json
+
+    def spy_validate_json(cls, *a, **kw):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_validate_json(*a, **kw)
+
+    tracemalloc.start()
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(VectorChunkMetadata, "model_validate_json", classmethod(spy_validate_json))
+            loaded = VectorCollectionIndex.load(cfg, "col_scale")
+            assert parse_calls == 0
+            # Filtered search via SQLite preserves exact metadata filtering and 1-based pages
+            filtered = loaded.search(
+                _deterministic_vec("revenue"),
+                top_k=5,
+                filters=RetrievalFilter(document_ids=("doc_3",), min_page=4, max_page=6, extraction_methods=("native",)),
+            )
+            assert len(filtered) == 5
+            assert all(h.document_id == "doc_3" and h.page_number in (4, 6) and h.extraction_method == "native" for h in filtered)
+            loaded.close()
+    finally:
+        tracemalloc.stop()
+
+    # Incremental update handles modified chunks AND deleted chunks correctly via rebuild
+    # 1) Unchanged -> 0 embedding calls
+    stub_idle = _ScaleStub()
+    idx_idle = asyncio.run(build_or_load_vector_index(real_reader, stub_idle, cfg))
+    assert stub_idle.calls == []
+    idx_idle.close()
+
+    # 2) Modified chunk on (doc_0, p1) -> rebuild replaces stale content accurately
+    repo.replace_page_bundle(
+        PageBundle(
+            page=PageRecord(
+                collection_id="col_scale",
+                document_id="doc_0",
+                page_number=1,
+                status="processed",
+                text="Updated litigation disclosure settlement.",
+                extraction_method="ocr",
+            ),
+            chunks=(
+                _chunk(
+                    "col_scale",
+                    "doc_0",
+                    1,
+                    "chk_d0_p1_0",
+                    0,
+                    "Updated litigation disclosure settlement.",
+                ),
+            ),  # Note: chk_d0_p1_1..5 were deleted!
+        )
+    )
+    stub_rebuild = _ScaleStub()
+    idx_rebuilt = asyncio.run(build_or_load_vector_index(real_reader, stub_rebuild, cfg))
+    assert idx_rebuilt.unit_count == 295  # 300 - 5 deleted chunks
+    assert idx_rebuilt.has_chunk("chk_d0_p1_0") is True
+    assert idx_rebuilt.has_chunk("chk_d0_p1_1") is False  # Deleted chunk removed!
+    assert idx_rebuilt.corpus_fingerprint == compute_corpus_fingerprint(real_reader)
+    lit_hits = idx_rebuilt.search(
+        _deterministic_vec("litigation"),
+        top_k=3,
+        filters=RetrievalFilter(document_ids=("doc_0",), max_page=1),
+    )
+    assert [h.chunk_id for h in lit_hits] == ["chk_d0_p1_0"]
+    idx_rebuilt.close()
