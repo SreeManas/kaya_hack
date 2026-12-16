@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -11,14 +12,24 @@ import sqlite3
 import tempfile
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import closing
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX path
+    msvcrt = None  # type: ignore[assignment]
 
 import faiss
 import numpy as np
@@ -47,6 +58,8 @@ _LEGACY_META_FILENAME = "corpus_meta.jsonl"
 _FAISS_FILENAME = "vector.faiss"
 _MANIFEST_FILENAME = "manifest.json"
 _ACTIVE_POINTER_FILENAME = "active.json"
+_WRITER_LOCK_FILENAME = ".writer.lock"
+_READER_LOCK_FILENAME = ".reader.lock"
 _GENERATIONS_DIRNAME = "generations"
 _GEN_SEQ_PATTERN = re.compile(r"^gen_(\d+)_[0-9a-f]+$")
 _HASH_CHUNK_BYTES = 65_536
@@ -249,13 +262,166 @@ def _copy_sqlite_db(src_conn: sqlite3.Connection, dst_path: Path) -> sqlite3.Con
     return dst_conn
 
 
-def _finalize_cleanup(conn_holder: list[sqlite3.Connection | None], temp_dir: str | None) -> None:
+def _write_and_fsync_text(path: Path, content: str) -> None:
+    with path.open("w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _open_lock_fd(lock_path: Path) -> int:
+    return os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+
+
+def _try_lock_exclusive(fd: int) -> bool:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    return True  # pragma: no cover
+
+
+def _lock_exclusive_blocking(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+
+
+def _try_lock_shared(fd: int) -> bool:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    return True  # pragma: no cover
+
+
+def _unlock_fd(fd: int) -> None:
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    elif msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _collection_writer_lock(index_dir: Path) -> Iterator[Path]:
+    """Acquire an OS-level cross-process exclusive lock on <collection_index_dir>/.writer.lock."""
+    index_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = index_dir / _WRITER_LOCK_FILENAME
+    fd = _open_lock_fd(lock_path)
+    acquired = False
+    try:
+        _lock_exclusive_blocking(fd)
+        acquired = True
+        yield lock_path
+    finally:
+        if acquired:
+            _unlock_fd(fd)
+        os.close(fd)
+
+
+@asynccontextmanager
+async def _async_collection_writer_lock(index_dir: Path) -> AsyncIterator[Path]:
+    """Acquire OS cross-process exclusive lock without blocking the event loop."""
+    index_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = index_dir / _WRITER_LOCK_FILENAME
+    fd = _open_lock_fd(lock_path)
+    acquired = False
+    try:
+        while not _try_lock_exclusive(fd):
+            await asyncio.sleep(0.005)
+        acquired = True
+        yield lock_path
+    finally:
+        if acquired:
+            _unlock_fd(fd)
+        os.close(fd)
+
+
+def _try_acquire_reader_lease(gen_dir: Path) -> int | None:
+    lock_path = gen_dir / _READER_LOCK_FILENAME
+    try:
+        fd = _open_lock_fd(lock_path)
+    except OSError:
+        return None
+    try:
+        if _try_lock_shared(fd):
+            return fd
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    return None
+
+
+def _has_active_reader(gen_dir: Path) -> bool:
+    lock_path = gen_dir / _READER_LOCK_FILENAME
+    if not lock_path.is_file():
+        return False
+    try:
+        fd = _open_lock_fd(lock_path)
+    except OSError:
+        return False
+    acquired = False
+    try:
+        acquired = _try_lock_exclusive(fd)
+        return not acquired
+    finally:
+        if acquired:
+            _unlock_fd(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _finalize_cleanup(
+    conn_holder: list[sqlite3.Connection | None],
+    temp_dir: str | None,
+    lease_holder: list[int | None] | None = None,
+) -> None:
     if conn_holder and conn_holder[0] is not None:
         try:
             conn_holder[0].close()
         except sqlite3.Error:
             pass
         conn_holder[0] = None
+    if lease_holder and lease_holder[0] is not None:
+        _unlock_fd(lease_holder[0])
+        try:
+            os.close(lease_holder[0])
+        except OSError:
+            pass
+        lease_holder[0] = None
     if temp_dir is not None:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -545,6 +711,7 @@ class VectorCollectionIndex:
         meta_db_path: Path | None = None,
         readonly_committed: bool = False,
         temp_work_dir: str | None = None,
+        reader_lease_fd: int | None = None,
     ) -> None:
         if not isinstance(collection_id, str) or not collection_id.strip():
             raise ValueError("collection_id must be a nonblank string")
@@ -573,7 +740,14 @@ class VectorCollectionIndex:
         self._readonly_committed = readonly_committed
         self._temp_work_dir = temp_work_dir
         self._conn_holder: list[sqlite3.Connection | None] = [meta_conn]
-        self._finalizer = weakref.finalize(self, _finalize_cleanup, self._conn_holder, self._temp_work_dir)
+        self._lease_holder: list[int | None] = [reader_lease_fd]
+        self._finalizer = weakref.finalize(
+            self,
+            _finalize_cleanup,
+            self._conn_holder,
+            self._temp_work_dir,
+            self._lease_holder,
+        )
         self._needs_fingerprint_recompute = False
 
     @classmethod
@@ -685,8 +859,10 @@ class VectorCollectionIndex:
         new_temp_dir: str | None,
         *,
         readonly: bool,
+        reader_lease_fd: int | None = None,
     ) -> None:
         old_conn = self._conn_holder[0]
+        old_lease = self._lease_holder[0]
         old_temp = self._temp_work_dir
         self._finalizer.detach()
         if old_conn is not None:
@@ -694,13 +870,26 @@ class VectorCollectionIndex:
                 old_conn.close()
             except sqlite3.Error:
                 pass
+        if old_lease is not None:
+            _unlock_fd(old_lease)
+            try:
+                os.close(old_lease)
+            except OSError:
+                pass
         if old_temp is not None:
             shutil.rmtree(old_temp, ignore_errors=True)
         self._conn_holder = [new_conn]
+        self._lease_holder = [reader_lease_fd]
         self._meta_db_path = new_db_path
         self._temp_work_dir = new_temp_dir
         self._readonly_committed = readonly
-        self._finalizer = weakref.finalize(self, _finalize_cleanup, self._conn_holder, self._temp_work_dir)
+        self._finalizer = weakref.finalize(
+            self,
+            _finalize_cleanup,
+            self._conn_holder,
+            self._temp_work_dir,
+            self._lease_holder,
+        )
 
     def has_chunk(self, chunk_id: str) -> bool:
         if self._unit_count == 0 or (self._conn_holder[0] is None and self._meta_db_path is None):
@@ -1030,8 +1219,8 @@ class VectorCollectionIndex:
             metadata_format="sqlite",
         )
         manifest_path = staging_dir / _MANIFEST_FILENAME
-        manifest_path.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-        _fsync_file(manifest_path)
+        _write_and_fsync_text(manifest_path, manifest.model_dump_json(indent=2))
+        _fsync_dir(staging_dir)
 
         # Pre-activation full integrity verification before touching active pointer.
         _, _, check_conn = _verify_generation_dir(
@@ -1044,12 +1233,36 @@ class VectorCollectionIndex:
         return manifest
 
     @classmethod
+    def _read_active_pointer(
+        cls,
+        index_dir: Path,
+        *,
+        expected_collection_id: str,
+    ) -> ActiveGenerationPointer:
+        active_path = index_dir / _ACTIVE_POINTER_FILENAME
+        try:
+            pointer = ActiveGenerationPointer.model_validate_json(active_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
+            raise CorruptVectorIndexError(
+                f"Corrupt active generation pointer for collection {expected_collection_id!r}: {exc}"
+            ) from exc
+        if pointer.pointer_version != VECTOR_ACTIVE_POINTER_VERSION:
+            raise VectorIndexCompatibilityError(
+                f"Unsupported active pointer_version {pointer.pointer_version}."
+            )
+        if pointer.collection_id != expected_collection_id:
+            raise VectorIndexCompatibilityError(
+                f"Active pointer belongs to collection {pointer.collection_id!r}, "
+                f"cannot load for {expected_collection_id!r}."
+            )
+        return pointer
+
+    @classmethod
     def _commit_active_pointer(cls, index_dir: Path, pointer: ActiveGenerationPointer) -> None:
         active_path = index_dir / _ACTIVE_POINTER_FILENAME
         tmp_active = index_dir / f"{_ACTIVE_POINTER_FILENAME}.tmp.{os.getpid()}.{uuid4().hex[:8]}"
         try:
-            tmp_active.write_text(pointer.model_dump_json(indent=2), encoding="utf-8")
-            _fsync_file(tmp_active)
+            _write_and_fsync_text(tmp_active, pointer.model_dump_json(indent=2))
             os.replace(tmp_active, active_path)
             _fsync_dir(index_dir)
         finally:
@@ -1067,20 +1280,44 @@ class VectorCollectionIndex:
         active_generation: str,
         remove_legacy_root_files: bool = False,
     ) -> None:
+        protected: set[str] = {active_generation}
+        active_path = index_dir / _ACTIVE_POINTER_FILENAME
+        if active_path.is_file():
+            try:
+                current_pointer = ActiveGenerationPointer.model_validate_json(
+                    active_path.read_text(encoding="utf-8")
+                )
+                protected.add(current_pointer.active_generation)
+            except (OSError, UnicodeDecodeError, ValidationError, ValueError):
+                pass
+
         gens_dir = index_dir / _GENERATIONS_DIRNAME
+        removed_any = False
         if gens_dir.is_dir():
             for child in gens_dir.iterdir():
-                if child.name == active_generation:
+                if child.name in protected:
                     continue
                 if child.is_dir():
+                    if _has_active_reader(child):
+                        logger.info(
+                            "Deferring cleanup of generation %s because an active reader lease exists.",
+                            child.name,
+                        )
+                        continue
                     shutil.rmtree(child)
+                    removed_any = True
                 else:
                     child.unlink()
+                    removed_any = True
+        if removed_any:
+            _fsync_dir(gens_dir)
+
         if remove_legacy_root_files:
             for legacy_name in (_LEGACY_META_FILENAME, _FAISS_FILENAME, _MANIFEST_FILENAME):
                 legacy_path = index_dir / legacy_name
                 if legacy_path.is_file():
                     legacy_path.unlink()
+            _fsync_dir(index_dir)
 
     def _commit_staged_generation(
         self,
@@ -1101,6 +1338,7 @@ class VectorCollectionIndex:
             self._conn_holder[0].close()
             self._conn_holder[0] = None
 
+        _fsync_dir(staging_dir)
         os.replace(staging_dir, final_gen_dir)
         _fsync_dir(gens_dir)
 
@@ -1114,9 +1352,22 @@ class VectorCollectionIndex:
         )
         self._commit_active_pointer(self._index_dir, pointer)
 
+        # Re-read the active pointer while holding the writer lock before cleanup.
+        verified_pointer = self._read_active_pointer(
+            self._index_dir,
+            expected_collection_id=self._collection_id,
+        )
+
         final_meta_path = final_gen_dir / _META_DB_FILENAME
         ro_conn = _connect_sqlite(final_meta_path, read_only=True)
-        self._replace_working_state(ro_conn, final_meta_path, None, readonly=True)
+        new_lease_fd = _try_acquire_reader_lease(final_gen_dir)
+        self._replace_working_state(
+            ro_conn,
+            final_meta_path,
+            None,
+            readonly=True,
+            reader_lease_fd=new_lease_fd,
+        )
         self._active_generation = gen_id
         self._generation_seq = gen_seq
         self._faiss_index = faiss_index
@@ -1128,21 +1379,25 @@ class VectorCollectionIndex:
         try:
             self._cleanup_obsolete_generations(
                 self._index_dir,
-                active_generation=gen_id,
+                active_generation=verified_pointer.active_generation,
                 remove_legacy_root_files=remove_legacy_root_files,
             )
         except Exception as exc:
             logger.warning(
                 "Post-commit cleanup failed for collection %r active generation %r: %s",
                 self._collection_id,
-                gen_id,
+                verified_pointer.active_generation,
                 exc,
             )
 
         return self._index_dir
 
     def save(self) -> Path:
-        """Persist current index into a new verified generation and commit active.json atomically."""
+        """Persist current index into a new verified generation and commit active.json under writer lock."""
+        with _collection_writer_lock(self._index_dir):
+            return self._save_locked()
+
+    def _save_locked(self) -> Path:
         gens_dir = self._index_dir / _GENERATIONS_DIRNAME
         gens_dir.mkdir(parents=True, exist_ok=True)
         gen_id, gen_seq = self._allocate_generation(self._index_dir)
@@ -1213,8 +1468,29 @@ class VectorCollectionIndex:
         *,
         expected_embedding_model: str | None,
         expected_dimension: int | None,
+        writer_locked: bool = False,
     ) -> VectorCollectionIndex:
-        """Safely validate and migrate a legacy B2.1 v1 index to generation v2 without deleting old files first."""
+        """Safely validate and migrate legacy B2.1 v1 index under writer lock without losing old files."""
+        if not writer_locked:
+            with _collection_writer_lock(index_dir):
+                return cls._migrate_legacy_v1_index(
+                    config,
+                    index_dir,
+                    collection_id,
+                    expected_embedding_model=expected_embedding_model,
+                    expected_dimension=expected_dimension,
+                    writer_locked=True,
+                )
+
+        # Another writer may have completed migration while we waited for .writer.lock.
+        if (index_dir / _ACTIVE_POINTER_FILENAME).is_file():
+            return cls._load_committed_v2(
+                index_dir,
+                collection_id,
+                expected_embedding_model=expected_embedding_model,
+                expected_dimension=expected_dimension,
+            )
+
         manifest_path = index_dir / _MANIFEST_FILENAME
         legacy_meta_path = index_dir / _LEGACY_META_FILENAME
         legacy_faiss_path = index_dir / _FAISS_FILENAME
@@ -1395,6 +1671,82 @@ class VectorCollectionIndex:
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
     @classmethod
+    def _load_committed_v2(
+        cls,
+        index_dir: Path,
+        collection_id: str,
+        *,
+        expected_embedding_model: str | None,
+        expected_dimension: int | None,
+    ) -> VectorCollectionIndex:
+        for attempt in range(3):
+            pointer = cls._read_active_pointer(index_dir, expected_collection_id=collection_id)
+            gen_dir = index_dir / _GENERATIONS_DIRNAME / pointer.active_generation
+            if not gen_dir.is_dir():
+                raise CorruptVectorIndexError(
+                    f"Active generation {pointer.active_generation!r} missing at {gen_dir}."
+                )
+
+            lease_fd = _try_acquire_reader_lease(gen_dir)
+            # Guard against a concurrent writer swapping active.json + cleaning gen_dir mid-open.
+            try:
+                rechecked = cls._read_active_pointer(index_dir, expected_collection_id=collection_id)
+            except CorruptVectorIndexError:
+                if lease_fd is not None:
+                    _unlock_fd(lease_fd)
+                    os.close(lease_fd)
+                raise
+            if rechecked.active_generation != pointer.active_generation and attempt < 2:
+                if lease_fd is not None:
+                    _unlock_fd(lease_fd)
+                    os.close(lease_fd)
+                continue
+
+            try:
+                manifest, faiss_index, meta_conn = _verify_generation_dir(
+                    gen_dir,
+                    collection_id=collection_id,
+                    expected_embedding_model=expected_embedding_model,
+                    expected_dimension=expected_dimension,
+                )
+                if manifest.generation_id is not None and manifest.generation_id != pointer.active_generation:
+                    meta_conn.close()
+                    raise CorruptVectorIndexError(
+                        f"Generation ID mismatch between pointer ({pointer.active_generation!r}) "
+                        f"and manifest ({manifest.generation_id!r})."
+                    )
+            except Exception:
+                if lease_fd is not None:
+                    _unlock_fd(lease_fd)
+                    try:
+                        os.close(lease_fd)
+                    except OSError:
+                        pass
+                raise
+
+            return cls(
+                collection_id=manifest.collection_id,
+                embedding_model=manifest.embedding_model,
+                dimension=manifest.dimension,
+                index_dir=index_dir,
+                corpus_fingerprint=manifest.corpus_fingerprint,
+                created_at=manifest.created_at,
+                updated_at=manifest.updated_at,
+                faiss_index=faiss_index,
+                unit_count=manifest.unit_count,
+                active_generation=pointer.active_generation,
+                generation_seq=pointer.generation_seq,
+                meta_conn=meta_conn,
+                meta_db_path=gen_dir / _META_DB_FILENAME,
+                readonly_committed=True,
+                reader_lease_fd=lease_fd,
+            )
+
+        raise CorruptVectorIndexError(
+            f"Unable to obtain consistent active generation snapshot for {collection_id!r}."
+        )
+
+    @classmethod
     def load(
         cls,
         config: Config | IntelligenceConfig,
@@ -1404,6 +1756,24 @@ class VectorCollectionIndex:
         expected_dimension: int | None = None,
     ) -> VectorCollectionIndex:
         """Load and validate ONLY the committed active generation (or safely migrate legacy v1)."""
+        return cls._load_internal(
+            config,
+            collection_id,
+            expected_embedding_model=expected_embedding_model,
+            expected_dimension=expected_dimension,
+            writer_locked=False,
+        )
+
+    @classmethod
+    def _load_internal(
+        cls,
+        config: Config | IntelligenceConfig,
+        collection_id: str,
+        *,
+        expected_embedding_model: str | None = None,
+        expected_dimension: int | None = None,
+        writer_locked: bool = False,
+    ) -> VectorCollectionIndex:
         if not isinstance(collection_id, str) or not collection_id.strip():
             raise ValueError("collection_id must be a nonblank string")
 
@@ -1435,66 +1805,40 @@ class VectorCollectionIndex:
                     collection_id,
                     expected_embedding_model=req_model,
                     expected_dimension=req_dim,
+                    writer_locked=writer_locked,
                 )
             raise VectorIndexNotFoundError(
                 f"Vector index not found for collection {collection_id!r} at {index_dir}."
             )
 
-        try:
-            pointer = ActiveGenerationPointer.model_validate_json(active_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
-            raise CorruptVectorIndexError(
-                f"Corrupt active generation pointer for collection {collection_id!r}: {exc}"
-            ) from exc
-
-        if pointer.pointer_version != VECTOR_ACTIVE_POINTER_VERSION:
-            raise VectorIndexCompatibilityError(
-                f"Unsupported active pointer_version {pointer.pointer_version}."
-            )
-        if pointer.collection_id != collection_id:
-            raise VectorIndexCompatibilityError(
-                f"Active pointer belongs to collection {pointer.collection_id!r}, "
-                f"cannot load for {collection_id!r}."
-            )
-
-        gen_dir = index_dir / _GENERATIONS_DIRNAME / pointer.active_generation
-        if not gen_dir.is_dir():
-            raise CorruptVectorIndexError(
-                f"Active generation {pointer.active_generation!r} missing at {gen_dir}."
-            )
-
-        manifest, faiss_index, meta_conn = _verify_generation_dir(
-            gen_dir,
-            collection_id=collection_id,
+        return cls._load_committed_v2(
+            index_dir,
+            collection_id,
             expected_embedding_model=req_model,
             expected_dimension=req_dim,
-        )
-        if manifest.generation_id is not None and manifest.generation_id != pointer.active_generation:
-            meta_conn.close()
-            raise CorruptVectorIndexError(
-                f"Generation ID mismatch between pointer ({pointer.active_generation!r}) "
-                f"and manifest ({manifest.generation_id!r})."
-            )
-
-        return cls(
-            collection_id=manifest.collection_id,
-            embedding_model=manifest.embedding_model,
-            dimension=manifest.dimension,
-            index_dir=index_dir,
-            corpus_fingerprint=manifest.corpus_fingerprint,
-            created_at=manifest.created_at,
-            updated_at=manifest.updated_at,
-            faiss_index=faiss_index,
-            unit_count=manifest.unit_count,
-            active_generation=pointer.active_generation,
-            generation_seq=pointer.generation_seq,
-            meta_conn=meta_conn,
-            meta_db_path=gen_dir / _META_DB_FILENAME,
-            readonly_committed=True,
         )
 
     @classmethod
     async def build_from_reader(
+        cls,
+        reader: CollectionReader,
+        embedding_service: EmbeddingProvider,
+        config: IntelligenceConfig,
+        *,
+        batch_size: int | None = None,
+    ) -> VectorCollectionIndex:
+        """Stream chunks in bounded batches into an isolated generation under cross-process lock."""
+        index_dir = collection_vector_index_dir(config, reader.collection_id)
+        async with _async_collection_writer_lock(index_dir):
+            return await cls._build_from_reader_locked(
+                reader,
+                embedding_service,
+                config,
+                batch_size=batch_size,
+            )
+
+    @classmethod
+    async def _build_from_reader_locked(
         cls,
         reader: CollectionReader,
         embedding_service: EmbeddingProvider,
@@ -1715,164 +2059,172 @@ class VectorCollectionIndex:
         batch_size: int | None = None,
         force_rebuild: bool = False,
     ) -> VectorCollectionIndex:
-        """Incrementally append net-new chunks in a new generation or rebuild cleanly when needed."""
+        """Incrementally append net-new chunks or rebuild under cross-process collection writer lock."""
         collection_id = reader.collection_id
-        if force_rebuild or not cls.exists(config, collection_id):
-            return await cls.build_from_reader(
-                reader,
-                embedding_service,
+        index_dir = collection_vector_index_dir(config, collection_id)
+        async with _async_collection_writer_lock(index_dir):
+            if force_rebuild or not cls.exists(config, collection_id):
+                return await cls._build_from_reader_locked(
+                    reader,
+                    embedding_service,
+                    config,
+                    batch_size=batch_size,
+                )
+
+            existing = cls._load_internal(
                 config,
-                batch_size=batch_size,
+                collection_id,
+                expected_embedding_model=embedding_service.model_name,
+                expected_dimension=embedding_service.expected_dimension,
+                writer_locked=True,
             )
 
-        existing = cls.load(
-            config,
-            collection_id,
-            expected_embedding_model=embedding_service.model_name,
-            expected_dimension=embedding_service.expected_dimension,
-        )
+            # Disk-backed verification table avoids keeping N chunk_id strings in Python RAM.
+            verify_temp_dir = tempfile.mkdtemp(prefix="ledis_vec_verify_")
+            verify_conn: sqlite3.Connection | None = None
+            live_hasher = hashlib.sha256()
+            live_count = 0
+            matched_existing = 0
+            has_new_chunks = False
+            needs_full_rebuild = False
 
-        # Disk-backed verification table avoids keeping N chunk_id strings in Python RAM.
-        verify_temp_dir = tempfile.mkdtemp(prefix="ledis_vec_verify_")
-        verify_conn: sqlite3.Connection | None = None
-        live_hasher = hashlib.sha256()
-        live_count = 0
-        matched_existing = 0
-        has_new_chunks = False
-        needs_full_rebuild = False
+            try:
+                verify_conn = _connect_sqlite(Path(verify_temp_dir) / "verify.sqlite3", read_only=False)
+                verify_conn.executescript(_TEMP_SEEN_SCHEMA)
+                verify_conn.execute("BEGIN IMMEDIATE")
 
-        try:
-            verify_conn = _connect_sqlite(Path(verify_temp_dir) / "verify.sqlite3", read_only=False)
-            verify_conn.executescript(_TEMP_SEEN_SCHEMA)
-            verify_conn.execute("BEGIN IMMEDIATE")
+                for chunk in reader.iter_chunks():
+                    if chunk.collection_id != collection_id:
+                        raise ValueError(
+                            f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, expected {collection_id!r}."
+                        )
+                    t_hash = _sha256_text(chunk.text)
+                    seen_row = verify_conn.execute(
+                        "SELECT text_hash, document_id, page_number, chunk_index FROM seen_live WHERE chunk_id = ?",
+                        (chunk.chunk_id,),
+                    ).fetchone()
+                    if seen_row is not None:
+                        if (str(seen_row[0]), str(seen_row[1]), int(seen_row[2]), int(seen_row[3])) != (
+                            t_hash,
+                            chunk.document_id,
+                            chunk.page_number,
+                            chunk.chunk_index,
+                        ):
+                            needs_full_rebuild = True
+                            break
+                        continue
 
-            for chunk in reader.iter_chunks():
-                if chunk.collection_id != collection_id:
-                    raise ValueError(
-                        f"Chunk {chunk.chunk_id} belongs to {chunk.collection_id!r}, expected {collection_id!r}."
+                    verify_conn.execute(
+                        "INSERT INTO seen_live (chunk_id, text_hash, document_id, page_number, chunk_index) VALUES (?, ?, ?, ?, ?)",
+                        (chunk.chunk_id, t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index),
                     )
-                t_hash = _sha256_text(chunk.text)
-                seen_row = verify_conn.execute(
-                    "SELECT text_hash, document_id, page_number, chunk_index FROM seen_live WHERE chunk_id = ?",
-                    (chunk.chunk_id,),
-                ).fetchone()
-                if seen_row is not None:
-                    if (str(seen_row[0]), str(seen_row[1]), int(seen_row[2]), int(seen_row[3])) != (
-                        t_hash,
-                        chunk.document_id,
-                        chunk.page_number,
-                        chunk.chunk_index,
-                    ):
+                    live_count += 1
+                    live_hasher.update(
+                        (
+                            f"{chunk.chunk_id}\t{chunk.document_id}\t{chunk.page_number}\t"
+                            f"{chunk.chunk_index}\t{t_hash}\n"
+                        ).encode("utf-8")
+                    )
+                    old_sig = existing._lookup_chunk_signature(chunk.chunk_id)
+                    if old_sig is None:
+                        has_new_chunks = True
+                    elif old_sig != (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index):
                         needs_full_rebuild = True
                         break
-                    continue
-
-                verify_conn.execute(
-                    "INSERT INTO seen_live (chunk_id, text_hash, document_id, page_number, chunk_index) VALUES (?, ?, ?, ?, ?)",
-                    (chunk.chunk_id, t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index),
-                )
-                live_count += 1
-                live_hasher.update(
-                    (
-                        f"{chunk.chunk_id}\t{chunk.document_id}\t{chunk.page_number}\t"
-                        f"{chunk.chunk_index}\t{t_hash}\n"
-                    ).encode("utf-8")
-                )
-                old_sig = existing._lookup_chunk_signature(chunk.chunk_id)
-                if old_sig is None:
-                    has_new_chunks = True
-                elif old_sig != (t_hash, chunk.document_id, chunk.page_number, chunk.chunk_index):
-                    needs_full_rebuild = True
-                    break
-                else:
-                    matched_existing += 1
-
-            verify_conn.commit()
-        except Exception:
-            if verify_conn is not None:
-                try:
-                    verify_conn.rollback()
-                except sqlite3.Error:
-                    pass
-            raise
-        finally:
-            if verify_conn is not None:
-                try:
-                    verify_conn.close()
-                except sqlite3.Error:
-                    pass
-            shutil.rmtree(verify_temp_dir, ignore_errors=True)
-
-        if not needs_full_rebuild and matched_existing != existing.unit_count:
-            needs_full_rebuild = True
-
-        if needs_full_rebuild:
-            existing.close()
-            return await cls.build_from_reader(
-                reader,
-                embedding_service,
-                config,
-                batch_size=batch_size,
-            )
-
-        live_fingerprint = (
-            f"empty:{live_hasher.hexdigest()}" if live_count == 0 else live_hasher.hexdigest()
-        )
-        if not has_new_chunks:
-            return existing
-
-        # Append only unseen chunks into a staged copy-on-write clone, never mutating active generation.
-        effective_batch = batch_size if batch_size is not None else config.embedding_batch_size
-        partial_pages = _collect_partial_pages(reader)
-        page_cache = _BoundedPageCache(reader)
-
-        def _iter_new_chunks() -> Iterator[ChunkRecord]:
-            for chunk in reader.iter_chunks():
-                if existing.has_chunk(chunk.chunk_id):
-                    continue
-                yield chunk
-
-        for new_batch in _batched(_iter_new_chunks(), effective_batch):
-            # Deduplicate repeated chunk_id within same reader stream before calling embed_texts.
-            deduped_batch: list[ChunkRecord] = []
-            seen_batch_ids: set[str] = set()
-            for chunk in new_batch:
-                if existing.has_chunk(chunk.chunk_id) or chunk.chunk_id in seen_batch_ids:
-                    continue
-                seen_batch_ids.add(chunk.chunk_id)
-                deduped_batch.append(chunk)
-            if not deduped_batch:
-                continue
-
-            emb_result = await embedding_service.embed_texts(
-                [c.text for c in deduped_batch],
-                collection_id=collection_id,
-                operation="embeddings",
-            )
-            page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
-            ext_methods: dict[tuple[str, int], str | None] = {}
-            for chunk in deduped_batch:
-                page_key = (chunk.document_id, chunk.page_number)
-                if page_key not in page_statuses:
-                    page_rec = page_cache.get(chunk.document_id, chunk.page_number)
-                    if page_rec is None:
-                        page_statuses[page_key] = "missing"
-                        ext_methods[page_key] = None
                     else:
-                        page_statuses[page_key] = page_rec.status
-                        ext_methods[page_key] = page_rec.extraction_method
-            existing.add_embeddings(
-                deduped_batch,
-                emb_result.vectors,
-                page_statuses=page_statuses,
-                extraction_methods=ext_methods,
-                partial_pages=partial_pages,
-            )
+                        matched_existing += 1
 
-        existing._corpus_fingerprint = live_fingerprint
-        existing._needs_fingerprint_recompute = False
-        existing.save()
-        return existing
+                verify_conn.commit()
+            except Exception:
+                if verify_conn is not None:
+                    try:
+                        verify_conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                existing.close()
+                raise
+            finally:
+                if verify_conn is not None:
+                    try:
+                        verify_conn.close()
+                    except sqlite3.Error:
+                        pass
+                shutil.rmtree(verify_temp_dir, ignore_errors=True)
+
+            if not needs_full_rebuild and matched_existing != existing.unit_count:
+                needs_full_rebuild = True
+
+            if needs_full_rebuild:
+                existing.close()
+                return await cls._build_from_reader_locked(
+                    reader,
+                    embedding_service,
+                    config,
+                    batch_size=batch_size,
+                )
+
+            live_fingerprint = (
+                f"empty:{live_hasher.hexdigest()}" if live_count == 0 else live_hasher.hexdigest()
+            )
+            if not has_new_chunks:
+                return existing
+
+            # Append only unseen chunks into a staged copy-on-write clone, never mutating active generation.
+            effective_batch = batch_size if batch_size is not None else config.embedding_batch_size
+            partial_pages = _collect_partial_pages(reader)
+            page_cache = _BoundedPageCache(reader)
+
+            def _iter_new_chunks() -> Iterator[ChunkRecord]:
+                for chunk in reader.iter_chunks():
+                    if existing.has_chunk(chunk.chunk_id):
+                        continue
+                    yield chunk
+
+            try:
+                for new_batch in _batched(_iter_new_chunks(), effective_batch):
+                    # Deduplicate repeated chunk_id within same reader stream before calling embed_texts.
+                    deduped_batch: list[ChunkRecord] = []
+                    seen_batch_ids: set[str] = set()
+                    for chunk in new_batch:
+                        if existing.has_chunk(chunk.chunk_id) or chunk.chunk_id in seen_batch_ids:
+                            continue
+                        seen_batch_ids.add(chunk.chunk_id)
+                        deduped_batch.append(chunk)
+                    if not deduped_batch:
+                        continue
+
+                    emb_result = await embedding_service.embed_texts(
+                        [c.text for c in deduped_batch],
+                        collection_id=collection_id,
+                        operation="embeddings",
+                    )
+                    page_statuses: dict[tuple[str, int], Literal["processed", "failed", "missing"]] = {}
+                    ext_methods: dict[tuple[str, int], str | None] = {}
+                    for chunk in deduped_batch:
+                        page_key = (chunk.document_id, chunk.page_number)
+                        if page_key not in page_statuses:
+                            page_rec = page_cache.get(chunk.document_id, chunk.page_number)
+                            if page_rec is None:
+                                page_statuses[page_key] = "missing"
+                                ext_methods[page_key] = None
+                            else:
+                                page_statuses[page_key] = page_rec.status
+                                ext_methods[page_key] = page_rec.extraction_method
+                    existing.add_embeddings(
+                        deduped_batch,
+                        emb_result.vectors,
+                        page_statuses=page_statuses,
+                        extraction_methods=ext_methods,
+                        partial_pages=partial_pages,
+                    )
+
+                existing._corpus_fingerprint = live_fingerprint
+                existing._needs_fingerprint_recompute = False
+                existing._save_locked()
+                return existing
+            except Exception:
+                existing.close()
+                raise
 
 
 async def build_or_load_vector_index(

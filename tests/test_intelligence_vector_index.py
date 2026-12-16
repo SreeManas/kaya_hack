@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import math
+import multiprocessing
 import os
 import shutil
 import sqlite3
@@ -952,3 +953,240 @@ def test_b211_scalability_memory_metadata_and_incremental_replace_delete(tmp_pat
     )
     assert [h.chunk_id for h in lit_hits] == ["chk_d0_p1_0"]
     idx_rebuilt.close()
+
+
+def _mp_write_generation_worker(
+    db_path: str,
+    proc_dir: str,
+    idx_dir: str,
+    col_id: str,
+    worker_tag: str,
+    iterations: int,
+    barrier: Any,
+    out_queue: Any,
+) -> None:
+    """Module-level spawn worker performing concurrent generation writes on one collection."""
+    from pathlib import Path
+
+    core = Config(
+        database_path=Path(db_path),
+        processed_dir=Path(proc_dir),
+        index_dir=Path(idx_dir),
+        openai_api_key="sk-test-mp",  # type: ignore[arg-type]
+        openai_model="gpt-4o-mini",
+    )
+    cfg = IntelligenceConfig(
+        core=core,
+        embedding_model="test-embed-4d",
+        embedding_dimensions=4,
+        embedding_batch_size=2,
+    )
+    barrier.wait(timeout=15)
+    gens: list[str] = []
+    for step in range(iterations):
+        idx = VectorCollectionIndex.create_empty(cfg, col_id)
+        chunks = [
+            _chunk(col_id, f"doc_{worker_tag}", step + 1, f"chk_{worker_tag}_{step}", 0, f"Revenue {worker_tag} step {step}"),
+            _chunk(col_id, f"doc_{worker_tag}", step + 1, f"chk_{worker_tag}_{step}_b", 1, f"Debt covenant {worker_tag} {step}"),
+        ]
+        vecs = np.vstack([_deterministic_vec(c.text) for c in chunks])
+        idx.add_embeddings(chunks, vecs)
+        idx.save()
+        assert idx.active_generation is not None
+        gens.append(idx.active_generation)
+        idx.close()
+    out_queue.put((worker_tag, gens))
+
+
+def test_b212_cross_process_concurrent_writes_and_monotonic_generations(tmp_path):
+    cfg = _make_config(tmp_path, embedding_model="test-embed-4d", embedding_dimensions=4)
+    col_id = "col_mp_concurrent"
+
+    # Seed initial committed generation first
+    seed = VectorCollectionIndex.create_empty(cfg, col_id)
+    c0 = _chunk(col_id, "doc_seed", 1, "chk_seed", 0, "Seed FY2024 revenue 500 crore.")
+    seed.add_embeddings([c0], np.vstack([_deterministic_vec(c0.text)]))
+    col_dir = seed.save()
+    seed.close()
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    out_queue = ctx.Queue()
+
+    p1 = ctx.Process(
+        target=_mp_write_generation_worker,
+        args=(
+            str(cfg.core.database_path),
+            str(cfg.core.processed_dir),
+            str(cfg.core.index_dir),
+            col_id,
+            "w1",
+            3,
+            barrier,
+            out_queue,
+        ),
+    )
+    p2 = ctx.Process(
+        target=_mp_write_generation_worker,
+        args=(
+            str(cfg.core.database_path),
+            str(cfg.core.processed_dir),
+            str(cfg.core.index_dir),
+            col_id,
+            "w2",
+            3,
+            barrier,
+            out_queue,
+        ),
+    )
+    p1.start()
+    p2.start()
+    p1.join(timeout=30)
+    p2.join(timeout=30)
+    assert p1.exitcode == 0
+    assert p2.exitcode == 0
+
+    results = dict([out_queue.get(timeout=5), out_queue.get(timeout=5)])
+    all_gens = results["w1"] + results["w2"]
+    assert len(all_gens) == 6
+    assert len(set(all_gens)) == 6  # Zero conflicting or duplicate generation IDs across processes!
+    assert (col_dir / ".writer.lock").is_file()
+
+    final = VectorCollectionIndex.load(cfg, col_id)
+    assert final.active_generation in all_gens
+    assert final.unit_count == 2
+    hits = final.search(_deterministic_vec("revenue"), top_k=2)
+    assert len(hits) == 2
+    final.close()
+
+
+def test_b212_async_writer_serialization_cleanup_safety_and_lock_release(tmp_path, monkeypatch):
+    cfg = _make_config(tmp_path, embedding_model="test-embed-4d", embedding_dimensions=4, batch_size=2)
+    repo = SqliteRepository(cfg.core)
+    repo.register_collection(
+        "col_async_lock",
+        documents=[DocumentRecord(collection_id="col_async_lock", document_id="d1", source_path="d1.pdf", page_count=1)],
+    )
+    repo.replace_page_bundle(
+        PageBundle(
+            page=PageRecord(
+                collection_id="col_async_lock",
+                document_id="d1",
+                page_number=1,
+                status="processed",
+                text="Revenue 100M.",
+                extraction_method="native",
+            ),
+            chunks=(
+                _chunk("col_async_lock", "d1", 1, "chk_1", 0, "Revenue 100M."),
+            ),
+        )
+    )
+    reader = SqliteCollectionReader("col_async_lock", config=cfg.core)
+
+    active_builds = 0
+    max_concurrent_builds = 0
+
+    class _SlowBuildStub(_StubEmbeddingService):
+        async def embed_texts(self, texts, *, collection_id=None, operation="embeddings"):
+            nonlocal active_builds, max_concurrent_builds
+            active_builds += 1
+            max_concurrent_builds = max(max_concurrent_builds, active_builds)
+            try:
+                await asyncio.sleep(0.02)
+                return await super().embed_texts(texts, collection_id=collection_id, operation=operation)
+            finally:
+                active_builds -= 1
+
+    async def _run_concurrent_builds():
+        idx_a, idx_b = await asyncio.gather(
+            VectorCollectionIndex.build_from_reader(reader, _SlowBuildStub(), cfg),
+            VectorCollectionIndex.build_from_reader(reader, _SlowBuildStub(), cfg),
+        )
+        return idx_a, idx_b
+
+    idx_a, idx_b = asyncio.run(_run_concurrent_builds())
+    assert max_concurrent_builds == 1  # Strictly serialized by .writer.lock without blocking event loop!
+    assert idx_a.active_generation != idx_b.active_generation
+    idx_a.close()
+    idx_b.close()
+
+    # Active reader lease protects previous generation from deletion during concurrent writer commit
+    col_dir = collection_vector_index_dir(cfg, "col_async_lock")
+    open_reader = VectorCollectionIndex.load(cfg, "col_async_lock")
+    gen_held_by_reader = open_reader.active_generation
+    assert gen_held_by_reader is not None
+
+    writer = VectorCollectionIndex.load(cfg, "col_async_lock")
+    c2 = _chunk("col_async_lock", "d1", 1, "chk_2", 1, "Covenant leverage 2.0x.")
+    writer.add_embeddings([c2], np.vstack([_deterministic_vec(c2.text)]))
+    writer.save()
+    gen_new = writer.active_generation
+    assert gen_new is not None and gen_new != gen_held_by_reader
+    writer.close()
+
+    # Cleanup deferred deleting gen_held_by_reader because open_reader holds its shared lease,
+    # AND _cleanup_obsolete_generations protects active.json even if called with a stale arg!
+    assert (col_dir / "generations" / gen_held_by_reader).is_dir()
+    assert open_reader.search(_deterministic_vec("revenue"), top_k=1)[0].chunk_id == "chk_1"
+    VectorCollectionIndex._cleanup_obsolete_generations(col_dir, active_generation="gen_000000_stale")
+    assert (col_dir / "generations" / gen_new).is_dir()
+
+    # Closing reader allows subsequent save cleanup to reclaim obsolete generation cleanly
+    open_reader.close()
+    writer2 = VectorCollectionIndex.load(cfg, "col_async_lock")
+    c3 = _chunk("col_async_lock", "d1", 1, "chk_3", 2, "Litigation resolved.")
+    writer2.add_embeddings([c3], np.vstack([_deterministic_vec(c3.text)]))
+    writer2.save()
+    gen_final = writer2.active_generation
+    writer2.close()
+    assert not (col_dir / "generations" / gen_held_by_reader).exists()
+    assert not (col_dir / "generations" / gen_new).exists()
+    assert gen_final is not None and (col_dir / "generations" / gen_final).is_dir()
+
+    # Exception & asyncio cancellation MUST release .writer.lock immediately
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            VectorCollectionIndex,
+            "_commit_active_pointer",
+            classmethod(lambda cls, *a, **kw: (_ for _ in ()).throw(RuntimeError("boom"))),
+        )
+        failing = VectorCollectionIndex.load(cfg, "col_async_lock")
+        c4 = _chunk("col_async_lock", "d1", 1, "chk_4", 3, "Extra chunk")
+        failing.add_embeddings([c4], np.vstack([_deterministic_vec(c4.text)]))
+        with pytest.raises(RuntimeError, match="boom"):
+            failing.save()
+        failing.close()
+
+    # Previous committed generation remains intact AND writer lock was released cleanly
+    recovered = VectorCollectionIndex.load(cfg, "col_async_lock")
+    assert recovered.active_generation == gen_final
+    assert recovered.unit_count == 3
+    recovered.save()  # Proves lock is not wedged after exception!
+    recovered.close()
+
+    # Async cancellation while holding .writer.lock releases it cleanly
+    started_embed = asyncio.Event()
+
+    class _CancelStub(_StubEmbeddingService):
+        async def embed_texts(self, texts, *, collection_id=None, operation="embeddings"):
+            started_embed.set()
+            await asyncio.sleep(10)
+            return await super().embed_texts(texts, collection_id=collection_id, operation=operation)
+
+    async def _cancel_write():
+        task = asyncio.create_task(
+            VectorCollectionIndex.build_from_reader(reader, _CancelStub(), cfg)
+        )
+        await started_embed.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Immediately verify subsequent locked build acquires .writer.lock without hanging
+        after_cancel = await asyncio.wait_for(
+            VectorCollectionIndex.build_from_reader(reader, _StubEmbeddingService(), cfg),
+            timeout=5.0,
+        )
+        after_cancel.close()
+
+    asyncio.run(_cancel_write())
