@@ -1,0 +1,261 @@
+"""Pydantic v2 contracts for LEDIS Developer B intelligence, retrieval, and Q&A outputs."""
+
+from __future__ import annotations
+
+from typing import Annotated, Literal, Self
+
+from pydantic import ConfigDict, Field, model_validator
+
+from core.models import Contract, Count, NonBlank, PageNumber, PageSource
+from engines.coverage import CoverageSummary, ProcessingCoverage
+
+
+class TokenUsage(Contract):
+    """Token and estimated USD cost accounting for an API operation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_default=True)
+
+    prompt_tokens: Count
+    completion_tokens: Count
+    total_tokens: Count
+    estimated_cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    model: NonBlank
+
+
+class CollectionSummary(Contract):
+    """Lightweight collection metadata for dashboard selection."""
+
+    collection_id: NonBlank
+    created_at: NonBlank
+    documents_total: Count | None = None
+    pages_processed: Count | None = None
+    pages_failed: Count | None = None
+
+
+class DocumentDisplayInfo(Contract):
+    """Display metadata resolved from DocumentRecord and ingestion manifest."""
+
+    collection_id: NonBlank
+    document_id: NonBlank
+    display_name: NonBlank
+    page_count: Count | None = None
+    size_bytes: Count | None = None
+
+
+class IndexableUnit(PageSource):
+    """A page-local chunk or serialized table entry eligible for indexing."""
+
+    source_id: NonBlank
+    source_type: Literal["chunk", "table"]
+    text: NonBlank
+    extraction_method: NonBlank | None = None
+    is_partial_page: bool = False
+
+
+class RetrievalFilter(Contract):
+    """Metadata constraints applied during vector, keyword, and hybrid retrieval."""
+
+    document_ids: Annotated[tuple[NonBlank, ...], Field(min_length=1)] | None = None
+    min_page: PageNumber | None = None
+    max_page: PageNumber | None = None
+    source_types: Annotated[tuple[Literal["chunk", "table"], ...], Field(min_length=1)] | None = None
+    extraction_methods: Annotated[tuple[NonBlank, ...], Field(min_length=1)] | None = None
+
+    @model_validator(mode="after")
+    def validate_page_bounds(self) -> Self:
+        if self.min_page is not None and self.max_page is not None and self.min_page > self.max_page:
+            raise ValueError("min_page must not exceed max_page")
+        return self
+
+
+class RetrievedEvidence(PageSource):
+    """Evidence unit returned by retrieval and hydrated from PageRecord."""
+
+    source_id: NonBlank
+    source_type: Literal["chunk", "table"]
+    snippet: NonBlank
+    page_text: str = ""
+    rrf_score: float = Field(ge=0.0, allow_inf_nan=False)
+    vector_rank: PageNumber | None = None
+    bm25_rank: PageNumber | None = None
+    is_partial_page: bool = False
+    page_status: Literal["processed", "failed"]
+
+
+class RetrievalResult(Contract):
+    """Collection-scoped hybrid retrieval output."""
+
+    collection_id: NonBlank
+    query: NonBlank
+    hits: tuple[RetrievedEvidence, ...] = ()
+    index_stale: bool = False
+    corpus_fingerprint: NonBlank
+
+    @model_validator(mode="after")
+    def validate_collection_isolation(self) -> Self:
+        for hit in self.hits:
+            if hit.collection_id != self.collection_id:
+                raise ValueError(
+                    f"Hit {hit.source_id} belongs to {hit.collection_id!r}, expected {self.collection_id!r}"
+                )
+        return self
+
+
+class VerificationOutcome(PageSource):
+    """Verification decision for a FactRecord stored in IntelligenceStore."""
+
+    fact_id: NonBlank
+    status: Literal["unverified", "verified", "rejected"]
+    method: Literal["deterministic_check", "llm_check"]
+    rationale: NonBlank
+    page_hash: NonBlank
+
+
+class CitationRef(PageSource):
+    """Explicit 1-based page citation paired with verbatim or normalized evidence."""
+
+    quote: NonBlank
+    verified_on_page: bool = False
+
+
+class SummaryClaim(Contract):
+    """A single summarized claim backed by one or more page-level citations."""
+
+    text: NonBlank
+    citations: Annotated[tuple[CitationRef, ...], Field(min_length=1)]
+
+
+class DocumentSummary(Contract):
+    """Hierarchical summary for a single source document."""
+
+    collection_id: NonBlank
+    document_id: NonBlank
+    display_name: NonBlank
+    claims: tuple[SummaryClaim, ...] = ()
+    coverage_note: str = ""
+
+    @model_validator(mode="after")
+    def validate_citation_scope(self) -> Self:
+        for claim in self.claims:
+            for cit in claim.citations:
+                if cit.collection_id != self.collection_id or cit.document_id != self.document_id:
+                    raise ValueError(
+                        f"Citation {(cit.collection_id, cit.document_id)} does not match document "
+                        f"{(self.collection_id, self.document_id)}"
+                    )
+        return self
+
+
+class CollectionSummaryReport(Contract):
+    """Collection-level executive summary paired with ProcessingCoverage and DocumentSummary items."""
+
+    collection_id: NonBlank
+    corpus_fingerprint: NonBlank
+    coverage_summary: CoverageSummary
+    executive_claims: tuple[SummaryClaim, ...] = ()
+    documents: tuple[DocumentSummary, ...] = ()
+    usage: TokenUsage | None = None
+
+    @property
+    def coverage(self) -> ProcessingCoverage:
+        """Expose underlying ProcessingCoverage without duplicating it in serialized form."""
+        return self.coverage_summary.coverage
+
+    @model_validator(mode="after")
+    def validate_collection_scope(self) -> Self:
+        for claim in self.executive_claims:
+            for cit in claim.citations:
+                if cit.collection_id != self.collection_id:
+                    raise ValueError(
+                        f"Executive citation belongs to {cit.collection_id!r}, expected {self.collection_id!r}"
+                    )
+        for doc in self.documents:
+            if doc.collection_id != self.collection_id:
+                raise ValueError(
+                    f"Document summary {doc.document_id} belongs to {doc.collection_id!r}, "
+                    f"expected {self.collection_id!r}"
+                )
+        return self
+
+
+class ContradictionSide(Contract):
+    """One side of a detected contradiction anchored to a document and 1-based page."""
+
+    document_id: NonBlank
+    page_number: PageNumber
+    fact_id: NonBlank | None = None
+    claim: NonBlank
+    evidence_text: NonBlank
+    raw_value: NonBlank | None = None
+    normalized_value: NonBlank | None = None
+    unit: NonBlank | None = None
+    period: NonBlank | None = None
+    condition: NonBlank | None = None
+
+
+class ContradictionItem(Contract):
+    """A verified conflict between two evidence-backed statements within a collection."""
+
+    contradiction_id: NonBlank
+    collection_id: NonBlank
+    kind: Literal["numerical", "qualitative", "temporal", "condition"]
+    severity: Literal["high", "medium", "low"]
+    topic: NonBlank
+    explanation: NonBlank
+    side_a: ContradictionSide
+    side_b: ContradictionSide
+
+    @model_validator(mode="after")
+    def validate_distinct_sides(self) -> Self:
+        if self.side_a == self.side_b:
+            raise ValueError("Contradiction sides must be distinct")
+        return self
+
+
+class ContradictionReport(Contract):
+    """Collection-wide contradiction analysis output."""
+
+    collection_id: NonBlank
+    corpus_fingerprint: NonBlank
+    items: tuple[ContradictionItem, ...] = ()
+    usage: TokenUsage | None = None
+
+    @model_validator(mode="after")
+    def validate_collection_scope(self) -> Self:
+        for item in self.items:
+            if item.collection_id != self.collection_id:
+                raise ValueError(
+                    f"Contradiction {item.contradiction_id} belongs to {item.collection_id!r}, "
+                    f"expected {self.collection_id!r}"
+                )
+        return self
+
+
+class QAResponse(Contract):
+    """Evidence-grounded question answering output with citation verification."""
+
+    collection_id: NonBlank
+    question: NonBlank
+    status: Literal["answered", "insufficient_evidence"]
+    answer: NonBlank
+    citations: tuple[CitationRef, ...] = ()
+    retrieved_evidence: tuple[RetrievedEvidence, ...] = ()
+    coverage_warnings: tuple[NonBlank, ...] = ()
+    usage: TokenUsage | None = None
+
+    @model_validator(mode="after")
+    def validate_grounding_and_scope(self) -> Self:
+        if self.status == "answered" and not self.citations:
+            raise ValueError("An answered QAResponse must include at least one citation")
+        for cit in self.citations:
+            if cit.collection_id != self.collection_id:
+                raise ValueError(
+                    f"Citation belongs to {cit.collection_id!r}, expected {self.collection_id!r}"
+                )
+        for ev in self.retrieved_evidence:
+            if ev.collection_id != self.collection_id:
+                raise ValueError(
+                    f"Retrieved evidence {ev.source_id} belongs to {ev.collection_id!r}, "
+                    f"expected {self.collection_id!r}"
+                )
+        return self
