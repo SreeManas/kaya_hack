@@ -19,6 +19,7 @@ class IntelligenceConfig(Contract):
 
     core: Config = Field(default_factory=Config)
     embedding_model: NonBlank = "text-embedding-3-small"
+    embedding_dimensions: int | None = Field(default=None, ge=1)
     embedding_batch_size: int = Field(default=64, ge=1)
     llm_max_retries: int = Field(default=4, ge=0)
     llm_base_backoff_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)

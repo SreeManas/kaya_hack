@@ -48,8 +48,24 @@ class IndexableUnit(PageSource):
     source_id: NonBlank
     source_type: Literal["chunk", "table"]
     text: NonBlank
+    chunk_index: Count | None = None
     extraction_method: NonBlank | None = None
     is_partial_page: bool = False
+
+
+class VectorSearchHit(PageSource):
+    """Ranked vector search hit retaining permanent chunk identity and page coordinates."""
+
+    chunk_id: NonBlank
+    chunk_index: Count
+    source_id: NonBlank
+    source_type: Literal["chunk", "table"] = "chunk"
+    score: float = Field(allow_inf_nan=False)
+    rank: PageNumber
+    snippet: NonBlank
+    extraction_method: NonBlank | None = None
+    is_partial_page: bool = False
+    page_status: Literal["processed", "failed", "missing"] = "processed"
 
 
 class RetrievalFilter(Contract):

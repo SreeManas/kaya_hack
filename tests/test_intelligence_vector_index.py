@@ -1,0 +1,519 @@
+"""Comprehensive deterministic tests for Developer B FAISS VectorCollectionIndex."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import math
+import shutil
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+
+import faiss
+import numpy as np
+import pytest
+
+from core.config import Config
+from core.models import ChunkRecord, DocumentRecord, PageRecord, ProcessingError
+from intelligence.config import IntelligenceConfig
+from intelligence.embeddings import EmbeddedChunkBatch, EmbeddingBatchResult, OpenAIEmbeddingService
+from intelligence.schemas import RetrievalFilter, VectorSearchHit
+from intelligence.vector_index import (
+    VECTOR_INDEX_FORMAT_VERSION,
+    CorruptVectorIndexError,
+    VectorCollectionIndex,
+    VectorIndexCompatibilityError,
+    VectorIndexConflictError,
+    VectorIndexManifest,
+    VectorIndexNotFoundError,
+    build_or_load_vector_index,
+    collection_vector_index_dir,
+    compute_corpus_fingerprint,
+    fetch_source_page,
+    search_vector_index,
+)
+from repository.sqlite import PageBundle, SqliteCollectionReader, SqliteRepository
+
+
+def _make_config(
+    tmp_path,
+    *,
+    embedding_model: str = "test-embed-4d",
+    embedding_dimensions: int | None = 4,
+    batch_size: int = 2,
+) -> IntelligenceConfig:
+    core = Config(
+        database_path=tmp_path / "db" / "ledis.sqlite3",
+        processed_dir=tmp_path / "processed",
+        index_dir=tmp_path / "indexes",
+        openai_api_key="sk-test-vector-index",  # type: ignore[arg-type]
+        openai_model="gpt-4o-mini",
+    )
+    return IntelligenceConfig(
+        core=core,
+        embedding_model=embedding_model,
+        embedding_dimensions=embedding_dimensions,
+        embedding_batch_size=batch_size,
+    )
+
+
+def _deterministic_vec(text: str, dim: int = 4) -> np.ndarray:
+    lowered = text.lower()
+    if "revenue" in lowered or "ebitda" in lowered:
+        raw = np.array([1.0, 0.1, 0.0, 0.0], dtype=np.float64)
+    elif "covenant" in lowered or "debt" in lowered:
+        raw = np.array([0.1, 1.0, 0.0, 0.0], dtype=np.float64)
+    elif "litigation" in lowered:
+        raw = np.array([0.0, 0.1, 1.0, 0.0], dtype=np.float64)
+    else:
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        raw = np.array([1.0 + digest[0] / 255.0, 1.0 + digest[1] / 255.0, 0.5, 0.5], dtype=np.float64)
+    if dim > 4:
+        raw = np.concatenate([raw, np.zeros(dim - 4, dtype=np.float64)])
+    raw = raw[:dim]
+    return (raw / np.linalg.norm(raw)).astype(np.float32)
+
+
+class _StubEmbeddingService:
+    def __init__(self, model_name: str = "test-embed-4d", expected_dimension: int | None = 4) -> None:
+        self._model_name = model_name
+        self._expected_dimension = expected_dimension
+        self.calls: list[list[str]] = []
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def expected_dimension(self) -> int | None:
+        return self._expected_dimension
+
+    async def embed_texts(
+        self,
+        texts,
+        *,
+        collection_id: str | None = None,
+        operation: str = "embeddings",
+    ) -> EmbeddingBatchResult:
+        batch = list(texts)
+        self.calls.append(batch)
+        dim = self._expected_dimension or 4
+        if not batch:
+            return EmbeddingBatchResult(
+                vectors=np.empty((0, dim), dtype=np.float32),
+                model=self._model_name,
+                dimension=dim,
+                prompt_tokens=0,
+                usage_known=True,
+                estimated_cost_usd=None,
+                cost_known=False,
+            )
+        arr = np.vstack([_deterministic_vec(t, dim=dim) for t in batch])
+        return EmbeddingBatchResult(
+            vectors=arr,
+            model=self._model_name,
+            dimension=dim,
+            prompt_tokens=len(batch) * 10,
+            usage_known=True,
+            estimated_cost_usd=None,
+            cost_known=False,
+        )
+
+    async def iter_embed_chunks(
+        self,
+        chunks: Iterable[ChunkRecord],
+        *,
+        batch_size: int | None = None,
+        collection_id: str | None = None,
+        operation: str = "embeddings",
+    ):
+        yield  # pragma: no cover
+
+
+def _chunk(col: str, doc: str, page: int, cid: str, idx: int, text: str) -> ChunkRecord:
+    return ChunkRecord(
+        collection_id=col,
+        document_id=doc,
+        page_number=page,
+        chunk_id=cid,
+        chunk_index=idx,
+        text=text,
+    )
+
+
+def test_faiss_index_add_search_filters_and_vector_validation(tmp_path):
+    cfg = _make_config(tmp_path)
+    idx = VectorCollectionIndex.create_empty(cfg, "col_alpha")
+
+    chunks = [
+        _chunk("col_alpha", "doc_fin", 3, "chk_rev_p3", 2, "FY2024 revenue reached INR 1,250 crore."),
+        _chunk("col_alpha", "doc_legal", 1, "chk_cov_p1", 0, "Debt service coverage ratio covenant >= 1.25x."),
+        _chunk("col_alpha", "doc_legal", 5, "chk_lit_p5", 4, "Pending tax litigation disclosed in annexure."),
+    ]
+    vecs = np.vstack([_deterministic_vec(c.text) for c in chunks])
+    add_res = idx.add_embeddings(
+        chunks,
+        vecs,
+        page_statuses={("doc_fin", 3): "processed", ("doc_legal", 1): "processed", ("doc_legal", 5): "processed"},
+        extraction_methods={("doc_fin", 3): "native", ("doc_legal", 1): "ocr", ("doc_legal", 5): "native"},
+        partial_pages={("doc_legal", 5)},
+    )
+    assert add_res.added == 3
+    assert add_res.skipped_duplicates == 0
+    assert idx.unit_count == 3
+
+    # Exact cosine search ranks revenue query hit first with permanent chunk_id & chunk_index
+    hits = search_vector_index(idx, _deterministic_vec("revenue growth"), top_k=3)
+    assert len(hits) == 3
+    assert isinstance(hits[0], VectorSearchHit)
+    assert hits[0].chunk_id == "chk_rev_p3"
+    assert hits[0].chunk_index == 2
+    assert hits[0].page_number == 3
+    assert hits[0].document_id == "doc_fin"
+    assert hits[0].collection_id == "col_alpha"
+    assert hits[0].rank == 1
+    assert hits[0].score == pytest.approx(1.0, abs=1e-4)
+
+    # Filtered search (document_id / page range / extraction_method) works via IDSelectorBatch
+    filtered = idx.search(
+        _deterministic_vec("litigation"),
+        top_k=5,
+        filters=RetrievalFilter(document_ids=("doc_legal",), min_page=2, extraction_methods=("native",)),
+    )
+    assert [h.chunk_id for h in filtered] == ["chk_lit_p5"]
+    assert filtered[0].is_partial_page is True
+    assert filtered[0].extraction_method == "native"
+
+    assert idx.search(_deterministic_vec("revenue"), filters=RetrievalFilter(document_ids=("missing_doc",))) == ()
+
+    # Malformed vector rejections
+    for bad_q in (
+        [1.0, 2.0],  # wrong dim
+        [float("nan"), 1.0, 0.0, 0.0],
+        [float("inf"), 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ):
+        with pytest.raises(Exception):
+            idx.search(bad_q)
+
+    with pytest.raises(ValueError, match="top_k"):
+        idx.search([1.0, 0.0, 0.0, 0.0], top_k=0)
+
+    with pytest.raises(VectorIndexCompatibilityError, match="dimension"):
+        idx.add_embeddings(
+            [_chunk("col_alpha", "doc_fin", 4, "chk_bad_dim", 0, "Wrong dim text")],
+            [[1.0, 0.0, 0.0]],
+        )
+
+
+def test_duplicate_chunks_and_conflicting_chunk_id(tmp_path):
+    cfg = _make_config(tmp_path)
+    idx = VectorCollectionIndex.create_empty(cfg, "col_dup")
+    c1 = _chunk("col_dup", "d1", 1, "chk_1", 0, "Unique paragraph")
+    v1 = _deterministic_vec(c1.text)
+
+    # Duplicate within same batch is skipped cleanly
+    res1 = idx.add_embeddings([c1, c1], np.vstack([v1, v1]))
+    assert res1.added == 1
+    assert res1.skipped_duplicates == 1
+
+    # Re-adding identical chunk later is also skipped
+    res2 = idx.add_embeddings([c1], np.vstack([v1]))
+    assert res2.added == 0
+    assert res2.skipped_duplicates == 1
+    assert idx.unit_count == 1
+
+    # Same chunk_id with different content raises conflict rather than creating duplicate vectors
+    c1_modified = _chunk("col_dup", "d1", 1, "chk_1", 0, "Altered paragraph")
+    with pytest.raises(VectorIndexConflictError, match="Conflicting duplicate chunk_id"):
+        idx.add_embeddings([c1_modified], np.vstack([_deterministic_vec(c1_modified.text)]))
+
+
+def test_save_load_roundtrip_corruption_tampering_and_compatibility(tmp_path):
+    cfg = _make_config(tmp_path, embedding_model="model-v1", embedding_dimensions=4)
+    idx = VectorCollectionIndex.create_empty(cfg, "col_persist")
+    c1 = _chunk("col_persist", "d1", 2, "chk_a", 1, "Revenue summary")
+    c2 = _chunk("col_persist", "d2", 7, "chk_b", 3, "Debt covenant clause")
+    idx.add_embeddings([c1, c2], np.vstack([_deterministic_vec(c1.text), _deterministic_vec(c2.text)]))
+
+    saved_dir = idx.save()
+    assert saved_dir == collection_vector_index_dir(cfg, "col_persist")
+    assert list(saved_dir.glob("*.tmp.*")) == []
+
+    loaded = VectorCollectionIndex.load(cfg, "col_persist")
+    assert loaded.collection_id == "col_persist"
+    assert loaded.unit_count == 2
+    assert loaded.dimension == 4
+    hits = loaded.search(_deterministic_vec("Debt covenant"), top_k=2)
+    assert hits[0].chunk_id == "chk_b"
+    assert hits[0].page_number == 7
+
+    # Missing index -> VectorIndexNotFoundError
+    with pytest.raises(VectorIndexNotFoundError):
+        VectorCollectionIndex.load(cfg, "col_never_created")
+
+    # Model mismatch / dimension mismatch detection
+    cfg_other_model = _make_config(tmp_path, embedding_model="model-v2", embedding_dimensions=4)
+    with pytest.raises(VectorIndexCompatibilityError, match="Embedding model mismatch"):
+        VectorCollectionIndex.load(cfg_other_model, "col_persist")
+
+    cfg_other_dim = _make_config(tmp_path, embedding_model="model-v1", embedding_dimensions=8)
+    with pytest.raises(VectorIndexCompatibilityError, match="dimension mismatch"):
+        VectorCollectionIndex.load(cfg_other_dim, "col_persist")
+
+    # Cross-collection load rejection (copying col_persist files into col_impostor dir)
+    impostor_dir = collection_vector_index_dir(cfg, "col_impostor")
+    shutil.copytree(saved_dir, impostor_dir)
+    with pytest.raises(VectorIndexCompatibilityError, match="belongs to collection 'col_persist'"):
+        VectorCollectionIndex.load(cfg, "col_impostor")
+
+    # Corrupt metadata file checksum detection
+    corrupt_dir = tmp_path / "indexes_corrupt"
+    cfg_corrupt = _make_config(tmp_path)
+    cfg_corrupt = IntelligenceConfig(
+        core=Config(
+            database_path=cfg.core.database_path,
+            processed_dir=cfg.core.processed_dir,
+            index_dir=corrupt_dir,
+            openai_api_key="sk-test",  # type: ignore[arg-type]
+        ),
+        embedding_model="model-v1",
+        embedding_dimensions=4,
+    )
+    c_bad_chunk = _chunk("col_bad", "d1", 2, "chk_bad_1", 0, "Revenue summary")
+    c_idx = VectorCollectionIndex.create_empty(cfg_corrupt, "col_bad")
+    c_idx.add_embeddings([c_bad_chunk], np.vstack([_deterministic_vec(c_bad_chunk.text)]))
+    c_dir = c_idx.save()
+
+    meta_path = c_dir / "corpus_meta.jsonl"
+    original_meta = meta_path.read_text(encoding="utf-8")
+    meta_path.write_text(original_meta + '{"corrupt": true}\n', encoding="utf-8")
+    with pytest.raises(CorruptVectorIndexError, match="checksum mismatch"):
+        VectorCollectionIndex.load(cfg_corrupt, "col_bad")
+
+    # Restore valid metadata, tamper FAISS file bytes
+    meta_path.write_text(original_meta, encoding="utf-8")
+    faiss_path = c_dir / "vector.faiss"
+    faiss_path.write_bytes(b"NOT_A_VALID_FAISS_INDEX")
+    with pytest.raises(CorruptVectorIndexError, match="checksum mismatch"):
+        VectorCollectionIndex.load(cfg_corrupt, "col_bad")
+
+    # Corrupt manifest JSON
+    manifest_path = c_dir / "manifest.json"
+    manifest_path.write_text("{broken json", encoding="utf-8")
+    with pytest.raises(CorruptVectorIndexError, match="Corrupt vector index manifest"):
+        VectorCollectionIndex.load(cfg_corrupt, "col_bad")
+
+    # Incompatible format_version
+    bad_manifest = VectorIndexManifest(
+        format_version=VECTOR_INDEX_FORMAT_VERSION + 99,
+        collection_id="col_bad",
+        embedding_model="model-v1",
+        dimension=4,
+        unit_count=1,
+        corpus_fingerprint=c_idx.corpus_fingerprint,
+        created_at=c_idx.created_at,
+        updated_at=c_idx.updated_at,
+        metadata_sha256="a" * 64,
+        faiss_sha256="b" * 64,
+    )
+    manifest_path.write_text(bad_manifest.model_dump_json(), encoding="utf-8")
+    with pytest.raises(VectorIndexCompatibilityError, match="format_version"):
+        VectorCollectionIndex.load(cfg_corrupt, "col_bad")
+
+
+def test_streaming_build_partial_missing_pages_empty_and_incremental_updates(tmp_path):
+    cfg = _make_config(tmp_path, embedding_model="test-embed-4d", embedding_dimensions=4, batch_size=2)
+    repo = SqliteRepository(cfg.core)
+
+    # 1) Empty collection round-trip builds cleanly without crashing or creating corrupt files
+    repo.register_collection("col_empty", documents=[])
+    empty_reader = SqliteCollectionReader("col_empty", config=cfg.core)
+    stub_empty = _StubEmbeddingService()
+    empty_idx = asyncio.run(build_or_load_vector_index(empty_reader, stub_empty, cfg))
+    assert empty_idx.unit_count == 0
+    assert stub_empty.calls == []
+    assert empty_idx.search([1.0, 0.0, 0.0, 0.0]) == ()
+    empty_reloaded = VectorCollectionIndex.load(cfg, "col_empty")
+    assert empty_reloaded.unit_count == 0
+
+    # 2) Multi-document collection with processed page, partial OCR error page, and missing page edge case
+    doc_a = DocumentRecord(collection_id="col_stream", document_id="doc_a", source_path="a.pdf", page_count=2)
+    doc_b = DocumentRecord(collection_id="col_stream", document_id="doc_b", source_path="b.pdf", page_count=2)
+    repo.register_collection("col_stream", documents=[doc_a, doc_b])
+
+    repo.replace_page_bundles(
+        [
+            PageBundle(
+                page=PageRecord(
+                    collection_id="col_stream",
+                    document_id="doc_a",
+                    page_number=1,
+                    status="processed",
+                    text="Page 1 verbatim revenue was INR 1,250 crore.",
+                    extraction_method="native",
+                ),
+                chunks=(
+                    _chunk("col_stream", "doc_a", 1, "chk_a1_0", 0, "Revenue was INR 1,250 crore."),
+                    _chunk("col_stream", "doc_a", 1, "chk_a1_1", 1, "Operating cash flow grew 14%."),
+                ),
+            ),
+            PageBundle(
+                page=PageRecord(
+                    collection_id="col_stream",
+                    document_id="doc_a",
+                    page_number=2,
+                    status="failed",
+                    text="",
+                    extraction_method=None,
+                ),
+                errors=(
+                    ProcessingError(
+                        collection_id="col_stream",
+                        error_id="err_a2",
+                        document_id="doc_a",
+                        page_number=2,
+                        stage="ocr",
+                        message="OCR failed on page 2",
+                    ),
+                ),
+            ),
+            PageBundle(
+                page=PageRecord(
+                    collection_id="col_stream",
+                    document_id="doc_b",
+                    page_number=1,
+                    status="processed",
+                    text="Debt covenant requires leverage <= 3.0x.",
+                    extraction_method="ocr",
+                ),
+                chunks=(
+                    _chunk("col_stream", "doc_b", 1, "chk_b1_0", 0, "Debt covenant requires leverage <= 3.0x."),
+                ),
+                errors=(
+                    ProcessingError(
+                        collection_id="col_stream",
+                        error_id="err_b1_partial",
+                        document_id="doc_b",
+                        page_number=1,
+                        stage="tables",
+                        message="Partial table extraction warning",
+                    ),
+                ),
+            ),
+        ],
+    )
+
+    real_reader = SqliteCollectionReader("col_stream", config=cfg.core)
+
+    # Wrap reader to both inject a chunk pointing to a missing PageRecord AND detect upfront list materialization
+    class _StreamingProbeReader:
+        def __init__(self, inner: SqliteCollectionReader) -> None:
+            self._inner = inner
+            self.yielded_during_first_build = 0
+
+        @property
+        def collection_id(self) -> str:
+            return self._inner.collection_id
+
+        def iter_documents(self):
+            return self._inner.iter_documents()
+
+        def iter_pages(self, *, document_id: str | None = None):
+            return self._inner.iter_pages(document_id=document_id)
+
+        def get_page(self, document_id: str, page_number: int) -> PageRecord:
+            return self._inner.get_page(document_id, page_number)
+
+        def iter_tables(self, *, document_id: str | None = None):
+            return self._inner.iter_tables(document_id=document_id)
+
+        def iter_facts(self, *, document_id: str | None = None):
+            return self._inner.iter_facts(document_id=document_id)
+
+        def iter_errors(self):
+            return self._inner.iter_errors()
+
+        def get_coverage(self):
+            return self._inner.get_coverage()
+
+        def iter_chunks(self, *, document_id: str | None = None) -> Iterator[ChunkRecord]:
+            for c in self._inner.iter_chunks(document_id=document_id):
+                self.yielded_during_first_build += 1
+                yield c
+            # Also yield a chunk referencing missing page 99 (must not crash indexing)
+            self.yielded_during_first_build += 1
+            yield _chunk("col_stream", "doc_b", 99, "chk_missing_p99", 0, "Orphan missing page text.")
+
+    probe_reader = _StreamingProbeReader(real_reader)
+    yielded_snapshots: list[int] = []
+
+    class _CountingStub(_StubEmbeddingService):
+        async def embed_texts(self, texts, *, collection_id=None, operation="embeddings"):
+            yielded_snapshots.append(probe_reader.yielded_during_first_build)
+            return await super().embed_texts(texts, collection_id=collection_id, operation=operation)
+
+    stub = _CountingStub()
+
+    # Check bounded streaming: after 1 batch of size 2 inside stub, only 2 chunks were pulled
+    built = asyncio.run(VectorCollectionIndex.build_from_reader(probe_reader, stub, cfg, batch_size=2))
+    assert yielded_snapshots == [2, 4]
+    assert built.unit_count == 4
+    assert len(stub.calls) == 2  # 4 chunks in 2 batches of size 2
+
+    hits = built.search(_deterministic_vec("revenue"), top_k=4)
+    hit_by_id = {h.chunk_id: h for h in hits}
+    assert hit_by_id["chk_a1_0"].page_number == 1
+    assert hit_by_id["chk_a1_0"].extraction_method == "native"
+    assert hit_by_id["chk_b1_0"].is_partial_page is True
+    assert hit_by_id["chk_missing_p99"].page_status == "missing"
+
+    # Page-level citation preservation via fetch_source_page
+    source_page = fetch_source_page(real_reader, hit_by_id["chk_a1_0"])
+    assert source_page is not None
+    assert source_page.page_number == 1
+    assert "INR 1,250 crore" in source_page.text
+    assert fetch_source_page(real_reader, hit_by_id["chk_missing_p99"]) is None
+
+    # Cross-collection hit rejected by fetch_source_page
+    other_reader = SqliteCollectionReader("col_empty", config=cfg.core)
+    with pytest.raises(ValueError, match="belongs to"):
+        fetch_source_page(other_reader, hit_by_id["chk_a1_0"])
+
+    # 3) No-op load via build_or_load_vector_index makes ZERO new embedding calls
+    stub_noop = _StubEmbeddingService()
+    reused = asyncio.run(build_or_load_vector_index(real_reader, stub_noop, cfg))
+    assert reused.unit_count == 3  # real_reader has 3 chunks -> missing chunk removed -> rebuilt once
+    # Now real_reader fingerprint matches saved index -> next call makes 0 embedding calls!
+    stub_noop_2 = _StubEmbeddingService()
+    reused_again = asyncio.run(build_or_load_vector_index(real_reader, stub_noop_2, cfg))
+    assert stub_noop_2.calls == []
+    assert reused_again.corpus_fingerprint == compute_corpus_fingerprint(real_reader)
+
+    # 4) Adding a new repaired page (doc_a page 2) incrementally embeds ONLY the new chunk!
+    repo.replace_page_bundles(
+        [
+            PageBundle(
+                page=PageRecord(
+                    collection_id="col_stream",
+                    document_id="doc_a",
+                    page_number=2,
+                    status="processed",
+                    text="Litigation claim was settled in full.",
+                    extraction_method="ocr",
+                ),
+                chunks=(
+                    _chunk("col_stream", "doc_a", 2, "chk_a2_0", 0, "Litigation claim was settled in full."),
+                ),
+            )
+        ],
+    )
+    stub_inc = _StubEmbeddingService()
+    updated = asyncio.run(build_or_load_vector_index(real_reader, stub_inc, cfg))
+    assert updated.unit_count == 4
+    assert stub_inc.calls == [["Litigation claim was settled in full."]]
+    assert updated.corpus_fingerprint == compute_corpus_fingerprint(real_reader)
+    lit_hits = updated.search(_deterministic_vec("litigation"), top_k=1)
+    assert lit_hits[0].chunk_id == "chk_a2_0"
+    assert lit_hits[0].page_number == 2
