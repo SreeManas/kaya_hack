@@ -649,3 +649,274 @@ def test_b5_refusal_on_missing_failed_pages_and_contradictory_evidence(tmp_path:
     )
     assert resp_balanced.status == "answered"
     assert any("conflicting values" in w.lower() for w in resp_balanced.coverage_warnings)
+
+
+def test_b5_fix1_entity_value_association_same_page_and_fact_id(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-fix1-assoc"
+
+    page_text = (
+        "Acme Corp revenue was $100 million in FY 2024.\n"
+        "Beta Ltd revenue was $200 million in FY 2024."
+    )
+    f_acme = FactRecord(
+        collection_id=col,
+        document_id="doc-1",
+        page_number=1,
+        fact_id="f-acme",
+        evidence_text="Acme Corp revenue was $100 million in FY 2024.",
+        raw_value="$100 million",
+        normalized_value="100000000",
+        unit="USD",
+        metric="revenue",
+        entity="Acme Corp",
+        period="FY 2024",
+        extraction_method="deterministic",
+    )
+    f_beta = FactRecord(
+        collection_id=col,
+        document_id="doc-1",
+        page_number=1,
+        fact_id="f-beta",
+        evidence_text="Beta Ltd revenue was $200 million in FY 2024.",
+        raw_value="$200 million",
+        normalized_value="200000000",
+        unit="USD",
+        metric="revenue",
+        entity="Beta Ltd",
+        period="FY 2024",
+        extraction_method="deterministic",
+    )
+    _seed_page(repo, col, "doc-1", 1, page_text, facts=(f_acme, f_beta))
+    phash = compute_page_hash(page_text)
+    store.save_verifications(
+        col,
+        [
+            VerificationOutcome(
+                collection_id=col, document_id="doc-1", page_number=1, fact_id="f-acme",
+                status="verified", method="deterministic_check", rationale="OK", page_hash=phash,
+            ),
+            VerificationOutcome(
+                collection_id=col, document_id="doc-1", page_number=1, fact_id="f-beta",
+                status="verified", method="deterministic_check", rationale="OK", page_hash=phash,
+            ),
+        ],
+    )
+    reader = SqliteCollectionReader(col, config=config.core)
+    res = RetrievalResult(
+        collection_id=col,
+        query="Acme and Beta revenue",
+        corpus_fingerprint="fp-assoc",
+        hits=(
+            RetrievedEvidence(
+                collection_id=col, document_id="doc-1", page_number=1, source_id="ch-1",
+                source_type="chunk", snippet=page_text, page_text=page_text, rrf_score=0.03,
+                page_status="processed", source_page_verified=True,
+            ),
+        ),
+    )
+
+    def _run(raw: _RawQAResponse) -> Any:
+        return asyncio.run(
+            answer_question(
+                reader, None, _StubLLM(lambda _p, **_kw: raw),
+                "What was revenue?", config, store=store, retrieval_result=res,
+            )
+        )
+
+    # 1. Cross-entity mismatch without fact_id -> MUST refuse
+    bad_no_fid = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Beta Ltd revenue was $100 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Beta Ltd revenue was $100 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=page_text),),
+                ),
+            ),
+        )
+    )
+    assert bad_no_fid.status == "insufficient_evidence"
+
+    # 2. Valid fact_id (f-acme) with mismatched entity (Beta Ltd) -> MUST refuse
+    bad_ent_fid = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Beta Ltd revenue was $100 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Beta Ltd revenue was $100 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_acme.evidence_text, fact_id="f-acme"),),
+                ),
+            ),
+        )
+    )
+    assert bad_ent_fid.status == "insufficient_evidence"
+
+    # 3. Valid fact_id (f-acme) with mismatched numeric value ($200 million) -> MUST refuse
+    bad_num_fid = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Acme Corp revenue was $200 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Acme Corp revenue was $200 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_acme.evidence_text, fact_id="f-acme"),),
+                ),
+            ),
+        )
+    )
+    assert bad_num_fid.status == "insufficient_evidence"
+
+    # 4. Correct Acme $100M claim passes
+    ok_acme = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Acme Corp revenue was $100 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Acme Corp revenue was $100 million in FY 2024.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_acme.evidence_text, fact_id="f-acme"),),
+                ),
+            ),
+        )
+    )
+    assert ok_acme.status == "answered"
+
+    # 5. Correct Beta $200M claim passes (even without fact_id)
+    ok_beta = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Beta Ltd revenue was $200 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Beta Ltd revenue was $200 million in FY 2024.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_beta.evidence_text),),
+                ),
+            ),
+        )
+    )
+    assert ok_beta.status == "answered"
+
+    # 6. Multiple entities & values in separate sentences on the same page pass cleanly
+    ok_both = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Acme Corp revenue was $100 million and Beta Ltd revenue was $200 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Acme Corp revenue was $100 million. Beta Ltd revenue was $200 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=page_text),),
+                ),
+            ),
+        )
+    )
+    assert ok_both.status == "answered"
+
+
+def test_b5_fix2_conflict_must_disclose_all_values_and_conflict(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-fix2-conflict"
+
+    t_a = "Acme Corp revenue in FY 2024 was $100 million."
+    t_b = "Acme Corp revenue in FY 2024 was $140 million."
+    fa = FactRecord(
+        collection_id=col, document_id="doc-a", page_number=1, fact_id="f-ca",
+        evidence_text=t_a, raw_value="$100 million", normalized_value="100000000",
+        unit="USD", metric="revenue", entity="Acme Corp", period="FY 2024", extraction_method="deterministic",
+    )
+    fb = FactRecord(
+        collection_id=col, document_id="doc-b", page_number=1, fact_id="f-cb",
+        evidence_text=t_b, raw_value="$140 million", normalized_value="140000000",
+        unit="USD", metric="revenue", entity="Acme Corp", period="FY 2024", extraction_method="deterministic",
+    )
+    _seed_page(repo, col, "doc-a", 1, t_a, facts=(fa,))
+    _seed_page(repo, col, "doc-b", 1, t_b, facts=(fb,))
+    reader = SqliteCollectionReader(col, config=config.core)
+    con_res = RetrievalResult(
+        collection_id=col,
+        query="Acme Corp FY 2024 revenue",
+        corpus_fingerprint="fp-fix2",
+        hits=(
+            RetrievedEvidence(
+                collection_id=col, document_id="doc-a", page_number=1, source_id="ch-a",
+                source_type="chunk", snippet=t_a, page_text=t_a, rrf_score=0.03,
+                page_status="processed", source_page_verified=True,
+            ),
+            RetrievedEvidence(
+                collection_id=col, document_id="doc-b", page_number=1, source_id="ch-b",
+                source_type="chunk", snippet=t_b, page_text=t_b, rrf_score=0.03,
+                page_status="processed", source_page_verified=True,
+            ),
+        ),
+    )
+
+    def _ask(raw: _RawQAResponse) -> Any:
+        return asyncio.run(
+            answer_question(
+                reader, None, _StubLLM(lambda _p, **_kw: raw),
+                "What was Acme Corp FY 2024 revenue?", config, store=store, retrieval_result=con_res,
+            )
+        )
+
+    c_both = (
+        _RawQACitation(document_id="doc-a", page_number=1, quote=t_a, fact_id="f-ca"),
+        _RawQACitation(document_id="doc-b", page_number=1, quote=t_b, fact_id="f-cb"),
+    )
+
+    # 1. Generic "conflict" word + only one value -> MUST refuse
+    r1 = _ask(
+        _RawQAResponse(
+            status="answered", answer="Sources conflict; revenue was $100 million.",
+            claims=(_RawQAClaim(text="Sources conflict; Acme Corp revenue was $100 million.", citations=(c_both[0],)),),
+        )
+    )
+    assert r1.status == "insufficient_evidence"
+
+    # 2. Generic "however" + only one value -> MUST refuse
+    r2 = _ask(
+        _RawQAResponse(
+            status="answered", answer="Revenue was $100 million, however.",
+            claims=(_RawQAClaim(text="Acme Corp revenue was $100 million, however.", citations=(c_both[0],)),),
+        )
+    )
+    assert r2.status == "insufficient_evidence"
+
+    # 3. Both values present WITHOUT conflict explanation -> MUST refuse
+    r3 = _ask(
+        _RawQAResponse(
+            status="answered", answer="Acme Corp revenue was $100 million and $140 million.",
+            claims=(_RawQAClaim(text="Acme Corp revenue in FY 2024 was $100 million and $140 million.", citations=c_both),),
+        )
+    )
+    assert r3.status == "insufficient_evidence"
+
+    # 4. Generic word "conflict" WITHOUT both values -> MUST refuse
+    r4 = _ask(
+        _RawQAResponse(
+            status="answered", answer="Sources conflict on Acme Corp revenue.",
+            claims=(_RawQAClaim(text="Sources conflict on Acme Corp FY 2024 revenue.", citations=(c_both[0],)),),
+        )
+    )
+    assert r4.status == "insufficient_evidence"
+
+    # 5. Both values disclosed + explicit conflict explanation + valid citations (including normalized equivalent $140,000,000) -> MUST accept
+    r5 = _ask(
+        _RawQAResponse(
+            status="answered",
+            answer="Sources report $100 million and $140,000,000, respectively; the values conflict.",
+            claims=(
+                _RawQAClaim(
+                    text="Sources report Acme Corp revenue was $100 million and $140,000,000, respectively; the values conflict.",
+                    citations=c_both,
+                ),
+            ),
+        )
+    )
+    assert r5.status == "answered"
+    assert len(r5.citations) == 2

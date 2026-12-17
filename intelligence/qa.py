@@ -37,6 +37,7 @@ from intelligence.verification import (
     _norm_ws,
     _parse_decimal_candidates,
     _phrase_in_text,
+    _split_evidence_clauses,
     _token_overlap_ratio,
 )
 from repository.contracts import CollectionReader
@@ -190,24 +191,147 @@ def _dates_supported(claim_text: str, evidence_haystack: str) -> tuple[bool, str
     return True, None
 
 
+_PERIOD_TOKEN_RE = re.compile(r"\b(?:FY\s*\d{4}|Q[1-4]\s*\d{4}|\d{4}\s*Q[1-4])\b", re.IGNORECASE)
+_NON_ENTITY_PHRASES = frozenset({"fiscal year", "financial year", "doc a", "doc b"})
+
+
+_SECTION_NUM_RE = re.compile(r"\b(?:section|clause|article|appendix|schedule|table|page)\s+\d+(?:\.\d+)*\b", re.IGNORECASE)
+
+
+def _non_year_decimals(text: str, page_context: str = "") -> set[Decimal]:
+    """Return normalized numeric values excluding standalone 4-digit calendar years and section labels in context."""
+    cleaned = text
+    if page_context:
+        for m in _SECTION_NUM_RE.finditer(text):
+            if _phrase_in_text(m.group(0), page_context):
+                cleaned = cleaned.replace(m.group(0), " ")
+    vals: set[Decimal] = set()
+    for val, _unit, _has_scale in _parse_decimal_candidates(cleaned):
+        if (
+            val == val.to_integral_value()
+            and Decimal("1900") <= val <= Decimal("2100")
+            and (str(int(val)) in page_context or not page_context)
+        ):
+            year_s = str(int(val))
+            if re.search(
+                rf"(?:FY\s*{year_s}|Q[1-4]\s*{year_s}|(?:fiscal|financial)\s+year\s+{year_s}|\b(?:in|of|year)\s+{year_s}\b|{year_s}-\d{{2}}-\d{{2}})",
+                text,
+                re.IGNORECASE,
+            ):
+                continue
+        vals.add(val)
+    return vals
+
+
+def _extract_clause_entities(clause: str, known_entities: Iterable[str] = ()) -> list[str]:
+    """Extract multi-word capitalized entities and known fact entities from a clause."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for ent in _CAPITALIZED_ENTITY_RE.findall(clause):
+        ent_norm = _norm_ws(ent).lower()
+        if (
+            ent_norm in _STOPWORDS
+            or ent_norm in _NON_ENTITY_PHRASES
+            or ent_norm == "unverified"
+            or _PERIOD_TOKEN_RE.fullmatch(ent.strip())
+        ):
+            continue
+        if len(ent_norm.split()) >= 2 and ent_norm not in seen:
+            seen.add(ent_norm)
+            found.append(ent.strip())
+    for known in known_entities:
+        kn = _norm_ws(known).lower()
+        if kn and kn not in seen and _phrase_in_text(known, clause):
+            seen.add(kn)
+            found.append(known.strip())
+    return found
+
+
+def _split_evidence_units(texts: Sequence[str]) -> list[str]:
+    """Split texts into individual sentences, bullets, and table rows."""
+    units: list[str] = []
+    for text in texts:
+        if not text or not text.strip():
+            continue
+        for line in text.splitlines():
+            line_s = line.strip()
+            if not line_s:
+                continue
+            for clause in _split_evidence_clauses(line_s):
+                if clause.strip():
+                    units.append(clause.strip())
+    return units
+
+
+def _fact_supports_clause(
+    clause: str,
+    fact: FactRecord,
+    known_entities: Iterable[str],
+    *,
+    page_context: str = "",
+) -> tuple[bool, str | None]:
+    """Check whether a specific FactRecord supports the entity, period, and numerical values in clause."""
+    clause_nums = _non_year_decimals(clause, page_context or fact.evidence_text)
+    fact_nums: set[Decimal] = set()
+    for src in (fact.raw_value, fact.evidence_text):
+        for v, _, _ in _parse_decimal_candidates(src):
+            fact_nums.add(v)
+    if fact.normalized_value:
+        for v, _, _ in _parse_decimal_candidates(fact.normalized_value):
+            fact_nums.add(v)
+        try:
+            fact_nums.add(Decimal(fact.normalized_value).normalize())
+        except Exception:
+            pass
+
+    if clause_nums and not clause_nums.issubset(fact_nums):
+        missing = sorted(str(v) for v in (clause_nums - fact_nums))
+        return False, f"Claimed numeric value(s) {missing} are not supported by linked fact {fact.fact_id!r}."
+
+    clause_entities = _extract_clause_entities(clause, known_entities)
+    if clause_entities and fact.entity:
+        fact_ent_norm = _norm_ws(fact.entity).lower()
+        for ent in clause_entities:
+            ent_norm = _norm_ws(ent).lower()
+            if ent_norm == fact_ent_norm:
+                continue
+            if _phrase_in_text(ent, fact.entity) or _phrase_in_text(fact.entity, ent):
+                continue
+            if _phrase_in_text(ent, fact.evidence_text):
+                continue
+            return (
+                False,
+                f"Claimed entity {ent!r} does not match linked fact {fact.fact_id!r} entity {fact.entity!r}.",
+            )
+
+    if fact.period:
+        fact_per_norm = re.sub(r"\s+", "", fact.period.strip().lower())
+        for pm in _PERIOD_TOKEN_RE.findall(clause):
+            pm_norm = re.sub(r"\s+", "", pm.strip().lower())
+            if pm_norm != fact_per_norm and not _phrase_in_text(pm, fact.evidence_text):
+                return (
+                    False,
+                    f"Claimed period {pm!r} conflicts with linked fact {fact.fact_id!r} period {fact.period!r}.",
+                )
+
+    return True, None
+
+
 def _claim_supported_by_evidence(
     claim_text: str,
     cited_haystacks: Sequence[str],
     linked_facts: Sequence[FactRecord],
+    *,
+    cited_quotes: Sequence[str] = (),
+    known_entities: Iterable[str] = (),
 ) -> tuple[bool, str | None]:
-    """Deterministically check that a claim does not introduce unsupported numbers, dates, or unrelated text."""
+    """Deterministically verify that claimed entities, values, dates, and clauses are co-located in evidence."""
     combined_parts = list(cited_haystacks)
     for fact in linked_facts:
         combined_parts.append(fact.evidence_text)
         combined_parts.append(fact.raw_value)
         if fact.normalized_value:
             combined_parts.append(fact.normalized_value)
-        if fact.entity:
-            combined_parts.append(fact.entity)
-        if fact.period:
-            combined_parts.append(fact.period)
-        if fact.condition:
-            combined_parts.append(fact.condition)
     combined = "\n".join(p for p in combined_parts if p and p.strip())
     if not combined:
         return False, "No grounded evidence text available to support claim."
@@ -224,14 +348,91 @@ def _claim_supported_by_evidence(
     ev_lower = _norm_ws(combined).lower()
     for ent in _CAPITALIZED_ENTITY_RE.findall(claim_text):
         ent_norm = _norm_ws(ent).lower()
-        if ent_norm in _STOPWORDS or ent_norm == "unverified":
+        if ent_norm in _STOPWORDS or ent_norm in _NON_ENTITY_PHRASES or ent_norm == "unverified":
             continue
-        # Skip sentence-initial common single words unless multi-word entity or absent as a word.
         words = ent_norm.split()
         if len(words) >= 2 and ent_norm not in ev_lower:
-            # Check individual significant words of entity before rejecting.
             if not all(_phrase_in_text(w, ev_lower) for w in words if w not in _STOPWORDS):
                 return False, f"Claimed entity '{ent}' is not supported by cited evidence."
+
+    # Build individual sentence/bullet/row evidence units so unrelated entities/values on the same page don't cross-match.
+    evidence_units = _split_evidence_units(list(cited_quotes) + list(cited_haystacks))
+    all_known = set(known_entities)
+    for f in linked_facts:
+        if f.entity:
+            all_known.add(f.entity)
+
+    claim_clauses = _split_evidence_units([claim_text])
+
+    # 1. When linked facts are present, validate numeric/entity/period alignment against the linked FactRecord(s).
+    if linked_facts:
+        for c_clause in claim_clauses:
+            c_nums = _non_year_decimals(c_clause, combined)
+            c_ents = _extract_clause_entities(c_clause, all_known)
+            if not c_nums and not c_ents:
+                continue
+            if c_nums:
+                if len(linked_facts) == 1:
+                    ok, reason = _fact_supports_clause(
+                        c_clause, linked_facts[0], all_known, page_context=combined
+                    )
+                    if not ok:
+                        return False, reason
+                else:
+                    # Multi-fact claim: every claimed numeric value must be supported by a matching linked fact.
+                    supported_nums: set[Decimal] = set()
+                    for lf in linked_facts:
+                        ent_ok = True
+                        if c_ents and lf.entity:
+                            ent_ok = any(
+                                _phrase_in_text(ent, lf.entity)
+                                or _phrase_in_text(lf.entity, ent)
+                                or _phrase_in_text(ent, lf.evidence_text)
+                                for ent in c_ents
+                            )
+                        if not ent_ok:
+                            continue
+                        for src in (lf.raw_value, lf.evidence_text):
+                            for v, _, _ in _parse_decimal_candidates(src):
+                                supported_nums.add(v)
+                        if lf.normalized_value:
+                            try:
+                                supported_nums.add(Decimal(lf.normalized_value).normalize())
+                            except Exception:
+                                pass
+                    if not c_nums.issubset(supported_nums):
+                        _, reason = _fact_supports_clause(c_clause, linked_facts[0], all_known)
+                        return False, reason
+            elif c_ents:
+                ent_matched_fact = any(
+                    f.entity and (
+                        _phrase_in_text(ent, f.entity)
+                        or _phrase_in_text(f.entity, ent)
+                        or _phrase_in_text(ent, f.evidence_text)
+                    )
+                    for ent in c_ents
+                    for f in linked_facts
+                )
+                if not ent_matched_fact:
+                    _, reason = _fact_supports_clause(c_clause, linked_facts[0], all_known)
+                    return False, reason
+    else:
+        # 2. Without a linked fact_id: require entity and numeric value in the SAME supporting sentence/row/unit.
+        for c_clause in claim_clauses:
+            c_nums = _non_year_decimals(c_clause, combined)
+            c_ents = _extract_clause_entities(c_clause, all_known)
+            if c_nums and c_ents:
+                co_located = False
+                for ev_unit in evidence_units:
+                    unit_nums = {v for v, _, _ in _parse_decimal_candidates(ev_unit)}
+                    if c_nums.issubset(unit_nums) and all(_phrase_in_text(ent, ev_unit) for ent in c_ents):
+                        co_located = True
+                        break
+                if not co_located:
+                    return (
+                        False,
+                        f"Entity/value association {c_ents} + {sorted(str(v) for v in c_nums)} is not established within the same supporting sentence or row.",
+                    )
 
     claim_tokens = _significant_claim_tokens(claim_text)
     if len(claim_tokens) >= 4:
@@ -253,41 +454,66 @@ _CONFLICT_ACK_RE = re.compile(
 
 def _detect_retrieved_conflicts(
     facts: Iterable[FactRecord],
-) -> list[tuple[str, tuple[str, ...]]]:
-    """Identify conflicting normalized values among facts on retrieved pages."""
+) -> list[tuple[str, tuple[str, ...], tuple[tuple[str, int], ...]]]:
+    """Identify conflicting normalized values among comparable facts on retrieved pages."""
     buckets: dict[tuple[str, str, str, str, str], dict[str, FactRecord]] = {}
     for fact in facts:
         if fact.verification_status == "rejected":
             continue
         if not fact.metric or not fact.entity or not fact.period or not fact.normalized_value:
             continue
+        period_norm = re.sub(r"[\s\-_/]+", "", fact.period.strip().lower())
+        period_norm = period_norm.replace("fiscalyear", "fy").replace("financialyear", "fy")
         key = (
             _norm_ws(fact.metric).lower(),
             _norm_ws(fact.entity).lower(),
-            _norm_ws(fact.period).lower(),
+            period_norm,
             _norm_ws(fact.unit or "").lower(),
             _norm_ws(fact.condition or "").lower(),
         )
-        val_key = _norm_ws(fact.normalized_value).lower()
+        raw_norm = _norm_ws(fact.normalized_value).lower()
+        try:
+            dec_key = f"dec:{Decimal(fact.normalized_value).normalize():f}"
+            val_key = dec_key
+        except Exception:
+            val_key = f"str:{raw_norm}"
         buckets.setdefault(key, {}).setdefault(val_key, fact)
 
-    conflicts: list[tuple[str, tuple[str, ...]]] = []
+    conflicts: list[tuple[str, tuple[str, ...], tuple[tuple[str, int], ...]]] = []
     for (metric, entity, period, _unit, _cond), val_map in buckets.items():
         if len(val_map) >= 2:
             raw_vals = tuple(dict.fromkeys(f.raw_value for f in val_map.values()))
-            conflicts.append((f"{metric} ({entity}, {period})", raw_vals))
+            coords = tuple(dict.fromkeys((f.document_id, f.page_number) for f in val_map.values()))
+            conflicts.append((f"{metric} ({entity}, {period})", raw_vals, coords))
     return conflicts
+
+
+def _value_disclosed_in_answer(
+    raw_val: str,
+    norm_ans: str,
+    ans_decimals: set[Decimal],
+) -> bool:
+    if _norm_ws(raw_val).lower() in norm_ans:
+        return True
+    val_cands = {v for v, _, _ in _parse_decimal_candidates(raw_val)}
+    if val_cands and val_cands.issubset(ans_decimals):
+        return True
+    return False
 
 
 def _answer_acknowledges_conflict(
     answer_text: str,
     conflict_vals: tuple[str, ...],
 ) -> bool:
-    if _CONFLICT_ACK_RE.search(answer_text):
-        return True
+    """Require explicit conflict explanation AND disclosure of every distinct conflicting value."""
+    if not _CONFLICT_ACK_RE.search(answer_text):
+        return False
     norm_ans = _norm_ws(answer_text).lower()
-    matched = sum(1 for rv in conflict_vals if _norm_ws(rv).lower() in norm_ans)
-    return matched >= 2
+    ans_decimals = {v for v, _, _ in _parse_decimal_candidates(answer_text)}
+    return all(
+        _value_disclosed_in_answer(rv, norm_ans, ans_decimals)
+        for rv in conflict_vals
+    )
 
 
 def validate_qa_claims(
@@ -300,7 +526,9 @@ def validate_qa_claims(
     facts_by_page: dict[tuple[str, int], tuple[FactRecord, ...]],
     index_stale: bool = False,
     require_verified: bool = False,
-    retrieved_conflicts: Sequence[tuple[str, tuple[str, ...]]] = (),
+    retrieved_conflicts: Sequence[
+        tuple[str, tuple[str, ...]] | tuple[str, tuple[str, ...], tuple[tuple[str, int], ...]]
+    ] = (),
 ) -> QAValidationResult:
     """Deterministically validate LLM QA claims and citations against retrieved source pages."""
     warnings: list[str] = []
@@ -562,10 +790,18 @@ def validate_qa_claims(
             rejected_reasons.append(f"Dropped claim with no valid citations: {claim.text!r}")
             continue
 
+        known_entities = {
+            f.entity
+            for cit in claim_citations
+            for f in facts_by_page.get((cit.document_id, cit.page_number), ())
+            if f.entity
+        }
         supported, support_reason = _claim_supported_by_evidence(
             claim.text,
             claim_haystacks,
             claim_facts,
+            cited_quotes=[cit.quote for cit in claim_citations],
+            known_entities=known_entities,
         )
         if not supported:
             rejected_reasons.append(f"Dropped unsupported claim: {support_reason}")
@@ -629,28 +865,36 @@ def validate_qa_claims(
         )
 
     final_answer = " ".join(valid_claim_texts)
-    for topic, conflict_vals in retrieved_conflicts:
+    cited_coords = {(c.document_id, c.page_number) for c in accepted_citations}
+    norm_ans = _norm_ws(final_answer).lower()
+    ans_cands = {v for v, _, _ in _parse_decimal_candidates(final_answer)}
+
+    for entry in retrieved_conflicts:
+        if len(entry) == 3:
+            topic, conflict_vals, conflict_coords = entry
+        else:
+            topic, conflict_vals = entry
+            conflict_coords = ()
+
         warnings.append(
             f"Retrieved evidence contains conflicting values for {topic}: {' vs '.join(conflict_vals)}."
         )
-        # Check whether the answer cites one side of this conflict without acknowledging the discrepancy.
-        norm_ans = _norm_ws(final_answer).lower()
-        touches_conflict = any(_norm_ws(rv).lower() in norm_ans for rv in conflict_vals)
-        if not touches_conflict:
-            ans_cands = {v for v, _, _ in _parse_decimal_candidates(final_answer)}
-            conf_cands = {v for rv in conflict_vals for v, _, _ in _parse_decimal_candidates(rv)}
-            touches_conflict = bool(ans_cands & conf_cands)
+        touches_conflict = (
+            any(_value_disclosed_in_answer(rv, norm_ans, ans_cands) for rv in conflict_vals)
+            or bool(set(conflict_coords) & cited_coords)
+            or bool(_CONFLICT_ACK_RE.search(final_answer))
+        )
         if touches_conflict and not _answer_acknowledges_conflict(final_answer, conflict_vals):
             return QAValidationResult(
                 status="insufficient_evidence",
                 answer=(
                     f"Insufficient resolved evidence for {topic}: retrieved sources report conflicting "
-                    f"values ({' vs '.join(conflict_vals)}) without establishing which is authoritative."
+                    f"values ({' vs '.join(conflict_vals)}) without disclosing all conflicting reports."
                 ),
                 citations=(),
                 citation_details=tuple(citation_details),
                 rejected_claim_reasons=tuple(rejected_reasons)
-                + (f"Unacknowledged conflict on {topic}: {' vs '.join(conflict_vals)}",),
+                + (f"Undisclosed or unresolved conflict on {topic}: {' vs '.join(conflict_vals)}",),
                 warnings=tuple(dict.fromkeys(warnings)),
             )
 
