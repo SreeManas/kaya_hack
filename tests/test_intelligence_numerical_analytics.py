@@ -409,3 +409,97 @@ def test_b431_bounded_processing_warnings_and_large_group_streaming(tmp_path: Pa
     rep_lim = analyze_numerical_facts(reader, store, config, max_facts=10, force_rebuild=True)
     assert rep_lim.coverage.facts_considered == 10
     assert any("Fact limit (10) reached" in w for w in rep_lim.warnings)
+
+
+def test_b432_decimal_sort_key_median_and_mad_outliers(tmp_path: Path) -> None:
+    from intelligence.numerical_analytics import _decimal_sort_key
+
+    sample_strs = [
+        "-1000",
+        "-100.01",
+        "-100",
+        "-1.201",
+        "-1.2",
+        "-1.19",
+        "-0.001",
+        "0",
+        "0.001",
+        "1.19",
+        "1.2",
+        "1.21",
+        "100",
+        "100.01",
+        "1000",
+    ]
+    decimals = [Decimal(s) for s in sample_strs]
+    assert sorted(decimals, key=_decimal_sort_key) == sorted(decimals)
+
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b432-dec"
+
+    # Median test for [1.19, 1.2, 1.21] -> 1.2; plus [-1.21, -1.2, -1.19] -> -1.2.
+    # Plus decimal MAD outlier test: [1.19, 1.20, 1.21, 1.18, 9.99] -> outlier 9.99.
+    facts = (
+        _fact(col, "doc-1", 1, "f-p1", entity="PosCo", period="2024", raw="1.19", norm="1.19", unit="USD"),
+        _fact(col, "doc-1", 1, "f-p2", entity="PosCo", period="2024", raw="1.20", norm="1.2", unit="USD"),
+        _fact(col, "doc-1", 1, "f-p3", entity="PosCo", period="2024", raw="1.21", norm="1.21", unit="USD"),
+        _fact(col, "doc-1", 1, "f-n1", entity="NegCo", period="2024", raw="-1.19", norm="-1.19", unit="USD"),
+        _fact(col, "doc-1", 1, "f-n2", entity="NegCo", period="2024", raw="-1.20", norm="-1.2", unit="USD"),
+        _fact(col, "doc-1", 1, "f-n3", entity="NegCo", period="2024", raw="-1.21", norm="-1.21", unit="USD"),
+        _fact(col, "doc-1", 1, "f-o1", entity="OutDecCo", period="2024", raw="1.19", norm="1.19", unit="USD"),
+        _fact(col, "doc-1", 1, "f-o2", entity="OutDecCo", period="2024", raw="1.20", norm="1.2", unit="USD"),
+        _fact(col, "doc-1", 1, "f-o3", entity="OutDecCo", period="2024", raw="1.21", norm="1.21", unit="USD"),
+        _fact(col, "doc-1", 1, "f-o4", entity="OutDecCo", period="2024", raw="1.18", norm="1.18", unit="USD"),
+        _fact(col, "doc-1", 1, "f-o5", entity="OutDecCo", period="2024", raw="9.99", norm="9.99", unit="USD"),
+    )
+    _seed_doc_page(repo, col, "doc-1", 1, "Decimal ordering page", facts)
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = analyze_numerical_facts(reader, store, config)
+
+    by_ent = {s.entity: s for s in report.metric_summaries}
+    assert by_ent["posco"].min_value == "1.19"
+    assert by_ent["posco"].median_value == "1.2"
+    assert by_ent["posco"].max_value == "1.21"
+
+    assert by_ent["negco"].min_value == "-1.21"
+    assert by_ent["negco"].median_value == "-1.2"
+    assert by_ent["negco"].max_value == "-1.19"
+
+    assert len(report.outliers) == 1
+    assert report.outliers[0].observation.fact_id == "f-o5"
+
+
+def test_b432_conservative_trends_omit_multi_observation_period(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b432-trends"
+
+    facts = (
+        _fact(col, "doc-1", 1, "f-2022", entity="Acme Corp", period="2022", raw="$100", norm="100", unit="USD"),
+        # 2023 has TWO conflicting/multiple observations -> MUST be omitted from trend, NOT averaged!
+        _fact(col, "doc-1", 1, "f-2023-a", entity="Acme Corp", period="2023", raw="$120", norm="120", unit="USD"),
+        _fact(col, "doc-2", 1, "f-2023-b", entity="Acme Corp", period="2023", raw="$140", norm="140", unit="USD"),
+        _fact(col, "doc-1", 1, "f-2024", entity="Acme Corp", period="2024", raw="$150", norm="150", unit="USD"),
+    )
+    _seed_doc_page(repo, col, "doc-1", 1, "Trends page 1", facts[:2] + (facts[3],))
+    _seed_doc_page(repo, col, "doc-2", 1, "Trends page 2", (facts[2],))
+
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = analyze_numerical_facts(reader, store, config)
+
+    # All 3 period summaries (including 2023 with 2 observations) must still be present!
+    by_period = {s.period: s for s in report.metric_summaries}
+    assert set(by_period.keys()) == {"2022", "2023", "2024"}
+    assert by_period["2023"].observation_count == 2
+    assert by_period["2023"].mean_value == "130"
+
+    # Only 2022 -> 2024 trend must be produced; 2023 must NOT be averaged into trends!
+    assert len(report.trends) == 1
+    tr = report.trends[0]
+    assert (tr.from_period, tr.to_period, tr.from_value, tr.to_value) == ("2022", "2024", "100", "150")
+    assert tr.absolute_change == "50"
+    assert tr.percentage_change == "50"
+    assert any("Omitted period '2023'" in w and "requiring reconciliation" in w for w in report.warnings)

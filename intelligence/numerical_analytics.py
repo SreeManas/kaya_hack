@@ -60,20 +60,31 @@ def _decimal_str(val: Decimal) -> str:
     return text or "0"
 
 
+def _compare_decimal_strings(a: str, b: str) -> int:
+    """Exact Decimal comparator for SQLite custom collation (no float conversion)."""
+    da = Decimal(a)
+    db = Decimal(b)
+    if da < db:
+        return -1
+    if da > db:
+        return 1
+    return 0
+
+
 def _decimal_sort_key(val: Decimal) -> str:
     """Encode any finite Decimal into a string whose lexicographical order matches numeric order."""
     norm = val.normalize()
     if norm == 0:
-        return "0"
+        return "1"
     tup = norm.as_tuple()
     assert isinstance(tup.exponent, int)
     digits_str = "".join(str(d) for d in tup.digits)
     exp = len(tup.digits) + tup.exponent - 1
     if tup.sign == 0:
-        return f"+{exp + 1_000_000:07d}{digits_str}"
-    inv_exp = f"{1_000_000 - exp:07d}"
+        return f"2{exp + 1_000_000_000_000:013d}{digits_str}"
+    inv_exp = f"{1_000_000_000_000 - exp:013d}"
     inv_digits = "".join(str(9 - d) for d in tup.digits)
-    return f"-{inv_exp}{inv_digits}:"
+    return f"0{inv_exp}{inv_digits}:"
 
 
 def _period_sort_key(period: str | None) -> tuple[int, int, int] | None:
@@ -162,13 +173,13 @@ def _median_from_sorted_table(
     mid = count // 2
     if count % 2 == 1:
         row = read_conn.execute(
-            "SELECT val_str FROM num_facts WHERE group_key = ? ORDER BY val_sort_key ASC, fact_id ASC LIMIT 1 OFFSET ?",
+            "SELECT val_str FROM num_facts WHERE group_key = ? ORDER BY val_str COLLATE DECIMAL_NUM ASC, fact_id ASC LIMIT 1 OFFSET ?",
             (group_key, mid),
         ).fetchone()
         assert row is not None
         return Decimal(row[0])
     rows = read_conn.execute(
-        "SELECT val_str FROM num_facts WHERE group_key = ? ORDER BY val_sort_key ASC, fact_id ASC LIMIT 2 OFFSET ?",
+        "SELECT val_str FROM num_facts WHERE group_key = ? ORDER BY val_str COLLATE DECIMAL_NUM ASC, fact_id ASC LIMIT 2 OFFSET ?",
         (group_key, mid - 1),
     ).fetchall()
     assert len(rows) == 2
@@ -200,13 +211,13 @@ def _mad_from_sorted_table(
     mid = count // 2
     if count % 2 == 1:
         row = read_conn.execute(
-            "SELECT dev_str FROM temp_devs ORDER BY dev_sort_key ASC LIMIT 1 OFFSET ?",
+            "SELECT dev_str FROM temp_devs ORDER BY dev_str COLLATE DECIMAL_NUM ASC LIMIT 1 OFFSET ?",
             (mid,),
         ).fetchone()
         assert row is not None
         return Decimal(row[0])
     rows = read_conn.execute(
-        "SELECT dev_str FROM temp_devs ORDER BY dev_sort_key ASC LIMIT 2 OFFSET ?",
+        "SELECT dev_str FROM temp_devs ORDER BY dev_str COLLATE DECIMAL_NUM ASC LIMIT 2 OFFSET ?",
         (mid - 1,),
     ).fetchall()
     assert len(rows) == 2
@@ -253,6 +264,8 @@ def analyze_numerical_facts(
         staging_path = Path(tmp_dir) / "num_staging.sqlite3"
         conn = sqlite3.connect(str(staging_path))
         read_conn = sqlite3.connect(str(staging_path))
+        conn.create_collation("DECIMAL_NUM", _compare_decimal_strings)
+        read_conn.create_collation("DECIMAL_NUM", _compare_decimal_strings)
         try:
             conn.execute(
                 """
@@ -497,7 +510,7 @@ def analyze_numerical_facts(
                                val_str, obs_json, document_id, page_number, comp_label, verification_status
                         FROM num_facts
                         WHERE group_key = ?
-                        ORDER BY val_sort_key ASC, fact_id ASC
+                        ORDER BY val_str COLLATE DECIMAL_NUM ASC, fact_id ASC
                         """,
                         (gkey,),
                     )
@@ -604,35 +617,40 @@ def analyze_numerical_facts(
                     if count < 2:
                         insufficient_data_groups += 1
 
-                    # Never generate trends across unknown entities or ambiguous periods.
+                    # Never generate trends across unknown entities, ambiguous periods, or multi-observation periods.
                     if entity is not None and period is not None and sort_key is not None:
-                        s_key = json.dumps([metric, entity, unit_family, basis_sig, condition], ensure_ascii=False)
-                        obs_json_list = json.dumps([o.model_dump() for o in kept_observations], ensure_ascii=False)
-                        with conn:
-                            conn.execute(
-                                """
-                                INSERT INTO trend_points (
-                                    series_key, metric, entity, unit_family, basis_sig, condition,
-                                    period, sort_year, sort_month, sort_day, mean_str, obs_json_list,
-                                    has_verified, has_unverified
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    s_key,
-                                    metric,
-                                    entity,
-                                    unit_family,
-                                    basis_sig,
-                                    condition,
-                                    period,
-                                    sort_key[0],
-                                    sort_key[1],
-                                    sort_key[2],
-                                    _decimal_str(mean_v),
-                                    obs_json_list,
-                                    1 if has_verified else 0,
-                                    1 if has_unverified else 0,
-                                ),
+                        if count == 1:
+                            s_key = json.dumps([metric, entity, unit_family, basis_sig, condition], ensure_ascii=False)
+                            obs_json_list = json.dumps([o.model_dump() for o in kept_observations], ensure_ascii=False)
+                            with conn:
+                                conn.execute(
+                                    """
+                                    INSERT INTO trend_points (
+                                        series_key, metric, entity, unit_family, basis_sig, condition,
+                                        period, sort_year, sort_month, sort_day, mean_str, obs_json_list,
+                                        has_verified, has_unverified
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        s_key,
+                                        metric,
+                                        entity,
+                                        unit_family,
+                                        basis_sig,
+                                        condition,
+                                        period,
+                                        sort_key[0],
+                                        sort_key[1],
+                                        sort_key[2],
+                                        _decimal_str(min_v),
+                                        obs_json_list,
+                                        1 if has_verified else 0,
+                                        1 if has_unverified else 0,
+                                    ),
+                                )
+                        else:
+                            warnings.append(
+                                f"Omitted period '{period}' for {metric} ({entity}, {unit_family}) from trend generation because it contains {count} observations requiring reconciliation."
                             )
 
                     # Conservative outlier detection: Modified Z-score via MAD, requiring count >= 4.
