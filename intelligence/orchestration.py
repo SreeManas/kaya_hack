@@ -457,15 +457,7 @@ class LEDISOrchestrator:
         )
         return (db_stat, wal_stat, chunk_sig, bm25_sig, vec_sig)
 
-    def check_index_health(self, collection_id: str, *, use_cache: bool = True) -> IndexHealthStatus:
-        cache_token: tuple[Any, ...] | None = None
-        if use_cache:
-            cache_token = self._health_cache_token(collection_id)
-            with self._health_lock:
-                cached = self._health_cache.get(collection_id)
-                if cached is not None and cached[0] == cache_token:
-                    return cached[1]
-
+    def _compute_index_health(self, collection_id: str) -> IndexHealthStatus:
         reader = self.reader(collection_id)
         fp = compute_corpus_fingerprint(reader)
         warnings: list[str] = []
@@ -502,7 +494,7 @@ class LEDISOrchestrator:
         except Exception:
             vec_ok = False
 
-        status = IndexHealthStatus(
+        return IndexHealthStatus(
             collection_id=collection_id,
             corpus_fingerprint=fp,
             bm25_available=bm25_ok,
@@ -513,10 +505,48 @@ class LEDISOrchestrator:
             vector_stale=vec_stale,
             warnings=tuple(warnings),
         )
-        post_token = self._health_cache_token(collection_id)
-        with self._health_lock:
-            self._health_cache[collection_id] = (post_token, status)
-        return status
+
+    def check_index_health(self, collection_id: str, *, use_cache: bool = True) -> IndexHealthStatus:
+        if use_cache:
+            pre_token = self._health_cache_token(collection_id)
+            with self._health_lock:
+                cached = self._health_cache.get(collection_id)
+                if cached is not None and cached[0] == pre_token:
+                    return cached[1]
+
+        last_status: IndexHealthStatus | None = None
+        for _attempt in range(2):
+            before_token = self._health_cache_token(collection_id)
+            status = self._compute_index_health(collection_id)
+            after_token = self._health_cache_token(collection_id)
+            last_status = status
+
+            if before_token == after_token:
+                if use_cache:
+                    with self._health_lock:
+                        self._health_cache[collection_id] = (before_token, status)
+                return status
+
+        assert last_status is not None
+        conservative_warnings = tuple(
+            dict.fromkeys(
+                list(last_status.warnings)
+                + [
+                    "Concurrent corpus or index changes occurred during index health validation; result is conservative and uncached."
+                ]
+            )
+        )
+        return IndexHealthStatus(
+            collection_id=last_status.collection_id,
+            corpus_fingerprint=last_status.corpus_fingerprint,
+            bm25_available=last_status.bm25_available,
+            bm25_units=last_status.bm25_units,
+            bm25_stale=True if last_status.bm25_available else False,
+            vector_available=last_status.vector_available,
+            vector_units=last_status.vector_units,
+            vector_stale=True if last_status.vector_available else False,
+            warnings=conservative_warnings,
+        )
 
     def get_collection_overview(self, collection_id: str) -> CollectionOverviewStats:
         reader = self.reader(collection_id)

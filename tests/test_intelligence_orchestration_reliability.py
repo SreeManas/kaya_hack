@@ -352,3 +352,89 @@ def test_fix6_index_health_cache_reuse_and_strict_stale_invalidation(
     h4 = orch.check_index_health(col)
     assert fp_calls == 3
     assert not h4.bm25_stale and not h4.vector_stale
+
+
+def test_fix6_race_corpus_and_index_changes_during_validation_never_cache_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_config(tmp_path, with_key=False)
+    repo = SqliteRepository(cfg.core)
+    store = IntelligenceStore(cfg)
+    col = "col-health-race"
+    _seed_one(repo, col, text="Acme Corp FY 2024 revenue was $100 million.")
+
+    reader = SqliteCollectionReader(col, config=cfg.core)
+    embedder = DeterministicHashEmbeddingProvider()
+    bm25 = build_or_load_bm25_index(reader, cfg)
+    vidx = asyncio.run(build_or_load_vector_index(reader, embedder, cfg))
+    bm25.close()
+    vidx.close()
+
+    orch = LEDISOrchestrator(cfg, store=store, embedding_service=embedder)
+
+    # 1. Corpus mutates DURING attempt 1's compute_corpus_fingerprint; attempt 2 sees no mutation and succeeds!
+    fp_calls = 0
+    orig_fp = orch_mod.compute_corpus_fingerprint
+
+    def _mutate_corpus_once(r: Any) -> str:
+        nonlocal fp_calls
+        fp_calls += 1
+        fp = orig_fp(r)
+        if fp_calls == 1:
+            # Deterministic concurrent write AFTER attempt 1 started but BEFORE after_token!
+            _seed_one(repo, col, text="Acme Corp FY 2024 revenue was $250 million.")
+        return fp
+
+    monkeypatch.setattr(orch_mod, "compute_corpus_fingerprint", _mutate_corpus_once)
+    res_retry = orch.check_index_health(col)
+    assert fp_calls == 2
+    assert res_retry.bm25_stale and res_retry.vector_stale
+    assert col in orch._health_cache
+
+    # Next cached call MUST NOT serve stale=False; it serves the verified stale=True snapshot without recomputing.
+    res_cached = orch.check_index_health(col)
+    assert fp_calls == 2
+    assert res_cached.bm25_stale and res_cached.vector_stale
+
+    # use_cache=False forces fresh evaluation even when cached.
+    res_uncached = orch.check_index_health(col, use_cache=False)
+    assert fp_calls == 3
+    assert res_uncached.bm25_stale and res_uncached.vector_stale
+
+    # 2. Index generation changes DURING attempt 1's validation -> attempt 2 succeeds cleanly
+    orch._health_cache.clear()
+    idx_calls = 0
+
+    def _rebuild_during_first_attempt(r: Any) -> str:
+        nonlocal idx_calls
+        idx_calls += 1
+        fp = orig_fp(r)
+        if idx_calls == 1:
+            b2 = build_or_load_bm25_index(r, cfg)
+            v2 = asyncio.run(build_or_load_vector_index(r, embedder, cfg))
+            b2.close()
+            v2.close()
+        return fp
+
+    monkeypatch.setattr(orch_mod, "compute_corpus_fingerprint", _rebuild_during_first_attempt)
+    res_idx_race = orch.check_index_health(col)
+    assert idx_calls == 2
+    assert not res_idx_race.bm25_stale and not res_idx_race.vector_stale
+
+    # 3. Both attempts see concurrent corpus changes -> conservative stale result returned and NOT cached!
+    orch._health_cache.clear()
+    both_calls = 0
+
+    def _mutate_both_attempts(r: Any) -> str:
+        nonlocal both_calls
+        both_calls += 1
+        fp = orig_fp(r)
+        _seed_one(repo, col, text=f"Mutation round {both_calls}")
+        return fp
+
+    monkeypatch.setattr(orch_mod, "compute_corpus_fingerprint", _mutate_both_attempts)
+    res_both = orch.check_index_health(col)
+    assert both_calls == 2
+    assert res_both.bm25_stale and res_both.vector_stale
+    assert any("Concurrent corpus or index changes" in w for w in res_both.warnings)
+    assert col not in orch._health_cache
