@@ -2,30 +2,33 @@
 
 Large-Scale, Evidence-Grounded Document Intelligence System
 
-Sprint 0–7 complete Developer A's deterministic document-processing backend:
+Developer A owns the deterministic document-processing backend:
 [PDF ingestion](docs/INTEGRATION_CONTRACT.md#pdf-ingestion),
 [parallel extraction](docs/INTEGRATION_CONTRACT.md#parallel-extraction),
 [deterministic fact preservation](docs/INTEGRATION_CONTRACT.md#deterministic-fact-preservation),
 page-local chunking, coverage aggregation, SQLite persistence (`SqliteCollectionReader`),
 and the synchronous pipeline (`process_documents` / `resume_collection`).
-Developer B's `intelligence/` modules and Streamlit dashboard (`app.py`) remain pending.
+Developer B integrates the `intelligence/` layer, unified orchestration (`intelligence/orchestration.py`),
+and the Streamlit dashboard (`app.py`, `ui/dashboard.py`).
 
 ## Quick start
 
-Use Python 3.11+ with SQLite 3.38+ and JSON functions. From the project root,
-create a virtual environment with `python -m venv .venv`. Activate it with
-`.\.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate` on Linux.
-Use `python3` for environment creation if required on Linux.
+Use Python 3.11+ (verified on Python 3.13.2) with SQLite 3.38+ and FTS5 support. From the project root,
+create a virtual environment with `python3 -m venv .venv`. Activate it with
+`.\.venv\Scripts\Activate.ps1` on PowerShell or `source .venv/bin/activate` on macOS/Linux.
 
 ```sh
-python -m pip install -r requirements.txt
-python -m pytest -q
-python -m repository.database
+python3 -m pip install -r requirements.txt
+python3 -m repository.database
+streamlit run app.py
 ```
 
-The last command prints the initialized database path. It is safe to repeat.
-Tests use temporary databases and generate PDF fixtures with PyMuPDF.
-No API key, external PDF, OCR engine or network service is needed to run them.
+The `repository.database` command initializes the SQLite schema safely and idempotently.
+To run offline intelligence and UI tests without an OpenAI API key:
+
+```sh
+python3 -m pytest tests/test_intelligence_*.py tests/test_b6_end_to_end.py -q
+```
 
 ## Configuration
 
@@ -129,12 +132,19 @@ metrics, periods, verbatim evidence, cell coordinates and native text spans.
 These small fixtures measure only the labeled examples. Repeat the benchmark
 on the same machine to assess run-to-run variation.
 
-## Later dependencies
+## Intelligence pipeline & evaluation (B1–B6)
 
-The frozen stack adds Streamlit, OpenAI,
-faiss-cpu, rank-bm25, pandas and Plotly as their modules are implemented.
-Keep `OPENAI_API_KEY` in the environment and select an
-`LEDIS_OPENAI_MODEL` before implementing API calls.
+- **Orchestration**: `LEDISOrchestrator` (`intelligence/orchestration.py`) connects Developer A's PDF ingestion/resume (`core.pipeline`), B3 contextual extraction & verification, B2 BM25 (SQLite FTS5) + FAISS vector indexing & RRF hybrid retrieval, B4 hierarchical summarization, contradiction detection & Decimal numerical analytics, and B5 evidence-grounded Q&A (`intelligence/qa.py`).
+- **Offline / Reduced-Functionality Operation**: Without `OPENAI_API_KEY`, deterministic verification, BM25 keyword search, deterministic contradiction detection, Decimal numerical analytics, dashboard inspection, and the B5 offline benchmark still operate cleanly. Live LLM fact extraction, OpenAI embeddings/vector indexing, LLM summarization, and live Q&A require `OPENAI_API_KEY` and `LEDIS_OPENAI_MODEL`.
+- **Evaluation Harness**: `intelligence/evaluation.py` provides a 10-case synthetic offline evaluation suite covering direct factual, numerical, deadline, obligation/condition, multi-document, conflicting-value, insufficient-evidence, unverified-fact, failed-page, and misleading-terminology scenarios. Measured offline mock metrics (`run_default_evaluation`): `answer_success_rate=1.0`, `citation_precision=1.0`, `citation_validity_rate=1.0`, `evidence_grounding_rate=1.0`, `unsupported_answer_rate=0.0`, `correct_refusal_rate=1.0`, `retrieval_recall_at_k=1.0` across 10/10 synthetic cases. Synthetic offline benchmarks do not guarantee real-world accuracy; semantic paraphrase nuances require human review.
+- **Integration Report**: See [B6 Integration Report](docs/B6_INTEGRATION_REPORT.md) for full architecture, scalability audit, and acceptance checklist.
+
+## Runtime dependencies
+
+- `PyMuPDF`, `pdfplumber`, `pytesseract`, `Pillow` (PDF parsing, tables, OCR wrapper)
+- `openai`, `faiss-cpu`, `numpy`, `pydantic` (LLM client, vector search, validation)
+- `streamlit`, `pandas` (Unified dashboard UI)
+- `OPENAI_API_KEY` and `LEDIS_OPENAI_MODEL` in environment for live AI operations.
 
 ## Developer handoff
 

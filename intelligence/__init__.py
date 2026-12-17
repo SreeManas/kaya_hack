@@ -80,6 +80,16 @@ from intelligence.llm_client import (
     OpenAIStructuredOutputError,
 )
 from intelligence.numerical_analytics import analyze_numerical_facts
+from intelligence.orchestration import (
+    CollectionOverviewStats,
+    CollectionRunState,
+    IndexHealthStatus,
+    LEDISOrchestrator,
+    PipelineExecutionReport,
+    StageState,
+    StageStatus,
+    StartupDiagnostics,
+)
 from intelligence.qa import (
     CitationCheckDetail,
     QAValidationResult,
@@ -202,6 +212,8 @@ __all__ = [
     "IntelligenceConfig",
     "IntelligenceStore",
     "CitationCheckDetail",
+    "CollectionOverviewStats",
+    "CollectionRunState",
     "DeterministicHashEmbeddingProvider",
     "EvaluationCase",
     "EvaluationCaseResult",
@@ -209,6 +221,8 @@ __all__ = [
     "EvaluationMetrics",
     "EvaluationPageSpec",
     "EvaluationReport",
+    "IndexHealthStatus",
+    "LEDISOrchestrator",
     "NumericalAnalyticsReport",
     "NumericalCoverageStats",
     "NumericalMetricSummary",
@@ -220,9 +234,13 @@ __all__ = [
     "OpenAIEmbeddingService",
     "OpenAIEmbeddingValidationError",
     "PendingReconciliationPayload",
+    "PipelineExecutionReport",
     "QAValidationResult",
     "QuestionAnsweringError",
     "ReservationResolutionAuditEntry",
+    "StageState",
+    "StageStatus",
+    "StartupDiagnostics",
     "UnresolvedReservationSummary",
     "UnresolvedReservationsReport",
     "ModelPricing",

@@ -12,3 +12,7 @@ openai>=2.36.0,<3
 # Developer B retrieval and vector indexing.
 numpy>=1.25,<3
 faiss-cpu>=1.10,<2
+
+# Developer B dashboard and analytics UI.
+streamlit>=1.45,<2
+pandas>=2.2,<3
