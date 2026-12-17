@@ -21,10 +21,12 @@ from core.models import (
     TableRecord,
 )
 from intelligence import (
+    CitationRef,
     CollectionSummaryReport,
     IntelligenceConfig,
     IntelligenceStore,
     SummarizationError,
+    SummaryClaim,
     VerificationOutcome,
     summarize_collection,
 )
@@ -40,6 +42,7 @@ from intelligence.summarization import (
     _RawSummaryClaim,
     _ReduceClaimsResponse,
     _ReducedClaimDraft,
+    _reduce_claims_hierarchically,
 )
 from repository.sqlite import PageBundle, SqliteCollectionReader, SqliteRepository
 
@@ -667,7 +670,7 @@ def test_b41_large_synthetic_collection_bounded_prompts_and_errors(tmp_path: Pat
             store,
             config,
             pages_per_batch=2,
-            max_chars_per_batch=700,
+            max_chars_per_batch=1500,
             reduce_batch_size=3,
             max_claims_per_document=2,
             max_executive_claims=3,
@@ -680,6 +683,9 @@ def test_b41_large_synthetic_collection_bounded_prompts_and_errors(tmp_path: Pat
     assert ops.count("summarization_map") == 32  # 8 docs * (8 / 2 pages)
     assert ops.count("summarization_doc_reduce") >= 8
     assert ops.count("summarization_collection_reduce") >= 2
+    # Every executive-represented fact_id from map survived compression across levels (8 docs * 4 map batches = 32).
+    exec_fids = {fid for c in report.executive_claims for fid in c.fact_ids}
+    assert len(exec_fids) == 32
 
     # Failure handling: transient provider errors raise SummarizationError; auth errors propagate cleanly.
     fail_llm = _StubSummarizerLLM(lambda *a: (_ for _ in ()).throw(OpenAIProviderError("502 Bad Gateway")))
@@ -689,3 +695,232 @@ def test_b41_large_synthetic_collection_bounded_prompts_and_errors(tmp_path: Pat
     auth_llm = _StubSummarizerLLM(lambda *a: (_ for _ in ()).throw(OpenAIAuthenticationError("Bad key")))
     with pytest.raises(OpenAIAuthenticationError):
         asyncio.run(summarize_collection(bulk_reader, auth_llm, store, config, force_rebuild=True))  # type: ignore[arg-type]
+
+
+def test_b411_non_shrinking_reduction_preserves_all_claims_citations_fact_ids_and_factless_claims(
+    tmp_path: Path,
+) -> None:
+    """Verify reduction preserves all claims/provenance without truncating to target_max_claims."""
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+
+    # 1. End-to-end non-shrinking reduction with 4 distinct documents & target max_executive_claims=2.
+    docs = [
+        DocumentRecord(
+            collection_id="col-preserve",
+            document_id=f"doc-{i}",
+            source_path=f"/docs/doc_{i}.pdf",
+            page_count=1,
+        )
+        for i in range(1, 5)
+    ]
+    bundles = []
+    outcomes = []
+    for i in range(1, 5):
+        text = f"Clause {i}: Obligation amount ${i * 50} million due 2025-07-0{i}."
+        fid = f"fact-pres-{i}"
+        bundles.append(
+            PageBundle(
+                page=PageRecord(
+                    collection_id="col-preserve",
+                    document_id=f"doc-{i}",
+                    page_number=1,
+                    status="processed",
+                    text=text,
+                    extraction_method="pymupdf",
+                ),
+                facts=(
+                    FactRecord(
+                        collection_id="col-preserve",
+                        document_id=f"doc-{i}",
+                        page_number=1,
+                        fact_id=fid,
+                        evidence_text=text,
+                        raw_value=f"${i * 50} million",
+                        normalized_value=str(i * 50_000_000),
+                        unit="USD",
+                        extraction_method="deterministic",
+                    ),
+                ),
+            )
+        )
+        outcomes.append(
+            VerificationOutcome(
+                collection_id="col-preserve",
+                document_id=f"doc-{i}",
+                page_number=1,
+                fact_id=fid,
+                status="verified" if i <= 2 else "unverified",
+                method="deterministic_check",
+                rationale="Test verification",
+                page_hash=compute_page_hash(text),
+            )
+        )
+
+    _seed(repo, "col-preserve", docs, bundles)
+    store.save_verifications("col-preserve", outcomes)
+
+    def _non_shrinking_handler(op: str, prompt: str, schema: Any) -> Any:
+        import re
+
+        if op == "summarization_map":
+            for i in range(1, 5):
+                quote = f"Clause {i}: Obligation amount ${i * 50} million due 2025-07-0{i}."
+                if quote in prompt:
+                    return _PageBatchSummaryResponse(
+                        claims=(
+                            _RawSummaryClaim(
+                                text=f"Doc {i} obligation ${i * 50}M due 2025-07-0{i}.",
+                                citations=(
+                                    _RawSummaryCitation(
+                                        page_number=1,
+                                        quote=quote,
+                                        fact_id=f"fact-pres-{i}",
+                                    ),
+                                ),
+                                fact_ids=(f"fact-pres-{i}",),
+                                is_verified=(i <= 2),
+                            ),
+                        )
+                    )
+        assert op == "summarization_collection_reduce"
+        # Non-shrinking reduction: returns 1 distinct draft per input index (zero compression).
+        rows = re.findall(r"^\[(\d+)\]\s+\([^)]+\):\s+(.+)$", prompt, flags=re.MULTILINE)
+        return _ReduceClaimsResponse(
+            claims=tuple(
+                _ReducedClaimDraft(text=line_text.strip(), source_claim_indices=(int(idx),))
+                for idx, line_text in rows
+            )
+        )
+
+    llm = _StubSummarizerLLM(_non_shrinking_handler)
+    reader = SqliteCollectionReader("col-preserve", config=config.core)
+
+    report = asyncio.run(
+        summarize_collection(
+            reader,
+            llm,  # type: ignore[arg-type]
+            store,
+            config,
+            reduce_batch_size=2,
+            max_executive_claims=2,
+        )
+    )
+
+    # All 4 claims must survive without truncation despite max_executive_claims=2!
+    assert len(report.executive_claims) == 4
+    preserved_fids = {fid for c in report.executive_claims for fid in c.fact_ids}
+    preserved_cits = {(cit.document_id, cit.page_number, cit.quote) for c in report.executive_claims for cit in c.citations}
+    assert preserved_fids == {"fact-pres-1", "fact-pres-2", "fact-pres-3", "fact-pres-4"}
+    assert len(preserved_cits) == 4
+
+    # 2. Direct reduction test: multiple claims WITHOUT fact_ids + mixed verified/unverified merge.
+    claim_v = SummaryClaim(
+        text="Verified revenue figure $100M.",
+        citations=(
+            CitationRef(
+                collection_id="col-preserve",
+                document_id="doc-1",
+                page_number=1,
+                quote="Verified revenue $100M",
+                fact_id="f-v",
+                verified_on_page=True,
+            ),
+        ),
+        fact_ids=("f-v",),
+        verification_status="verified",
+    )
+    claim_u = SummaryClaim(
+        text="[Unverified] Unverified covenant note.",
+        citations=(
+            CitationRef(
+                collection_id="col-preserve",
+                document_id="doc-2",
+                page_number=1,
+                quote="Unverified covenant note",
+                fact_id="f-u",
+                verified_on_page=False,
+            ),
+        ),
+        fact_ids=("f-u",),
+        verification_status="unverified",
+    )
+    factless_1 = SummaryClaim(
+        text="[Unverified] Narrative governance note A.",
+        citations=(
+            CitationRef(
+                collection_id="col-preserve",
+                document_id="doc-3",
+                page_number=2,
+                quote="Narrative governance note A",
+                verified_on_page=False,
+            ),
+        ),
+        fact_ids=(),
+        verification_status="unverified",
+    )
+    factless_2 = SummaryClaim(
+        text="[Unverified] Narrative governance note B.",
+        citations=(
+            CitationRef(
+                collection_id="col-preserve",
+                document_id="doc-4",
+                page_number=3,
+                quote="Narrative governance note B",
+                verified_on_page=False,
+            ),
+        ),
+        fact_ids=(),
+        verification_status="unverified",
+    )
+
+    # Mock LLM merges [0, 1] on Round 1 (verified + unverified) and drops BOTH factless claims (2, 3),
+    # then on Round 2 leaves [0] unmerged while again omitting BOTH factless claims -> non-shrinking exit!
+    def _omitting_handler(op: str, prompt: str, schema: Any) -> Any:
+        import re
+
+        rows = re.findall(r"^\[(\d+)\]", prompt, flags=re.MULTILINE)
+        indices = (0, 1) if len(rows) == 4 else (0,)
+        return _ReduceClaimsResponse(
+            claims=(
+                _ReducedClaimDraft(
+                    text="Combined revenue and covenant note.",
+                    source_claim_indices=indices,
+                ),
+            )
+        )
+
+    reduced, _ = asyncio.run(
+        _reduce_claims_hierarchically(
+            claims=(claim_v, claim_u, factless_1, factless_2),
+            llm=_StubSummarizerLLM(_omitting_handler),  # type: ignore[arg-type]
+            collection_id="col-preserve",
+            operation="summarization_collection_reduce",
+            scope_label="test preserve",
+            target_max_claims=1,
+            reduce_batch_size=4,
+            max_chars_per_batch=8000,
+            model=None,
+            max_output_tokens=1000,
+            temperature=None,
+            always_reduce_once=True,
+        )
+    )
+
+    # Round 1 merges [0, 1] and preserves omitted factless_1 & factless_2 => 3 claims (> target_max_claims=1).
+    # Round 2 sees no shrinkage (3 >= 3) and exits WITHOUT truncating factless_1 or factless_2!
+    assert len(reduced) == 3
+    all_cits = {(c.document_id, c.page_number, c.quote) for cl in reduced for c in cl.citations}
+    assert all_cits == {
+        ("doc-1", 1, "Verified revenue $100M"),
+        ("doc-2", 1, "Unverified covenant note"),
+        ("doc-3", 2, "Narrative governance note A"),
+        ("doc-4", 3, "Narrative governance note B"),
+    }
+    all_fids = {fid for cl in reduced for fid in cl.fact_ids}
+    assert all_fids == {"f-v", "f-u"}
+    # Combined verified + unverified claim MUST remain unverified!
+    combined_claim = next(cl for cl in reduced if "f-v" in cl.fact_ids)
+    assert combined_claim.verification_status == "unverified"
+    assert combined_claim.text.startswith("[Unverified]")

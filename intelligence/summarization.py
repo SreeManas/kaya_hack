@@ -484,19 +484,25 @@ async def _reduce_claims_hierarchically(
                     )
                 )
 
-            # Ensure important unrepresented source claims with distinct verified fact IDs survive.
+            # Ensure any omitted source claims, citations, or fact IDs survive reduction.
             represented_fids = {fid for c in next_level_claims for fid in c.fact_ids}
+            represented_cits = {cit for c in next_level_claims for cit in c.citations}
             for idx, src in enumerate(batch):
-                if idx not in covered_indices and (
-                    not src.fact_ids or any(fid not in represented_fids for fid in src.fact_ids)
+                if idx in covered_indices:
+                    continue
+                if (
+                    not src.fact_ids
+                    or any(fid not in represented_fids for fid in src.fact_ids)
+                    or any(cit not in represented_cits for cit in src.citations)
                 ):
                     next_level_claims.append(src)
                     represented_fids.update(src.fact_ids)
+                    represented_cits.update(src.citations)
 
         reduced_dedup = _dedup_summary_claims(next_level_claims)
-        # Guarantee termination if a reduction round stops shrinking claim count cleanly.
-        if len(reduced_dedup) >= len(current) and not (always_reduce_once and level == 1):
-            current = reduced_dedup[:target_max_claims]
+        # Preserve all claims cleanly without truncating if reduction fails to shrink.
+        if len(reduced_dedup) >= len(current):
+            current = reduced_dedup
             break
         current = reduced_dedup
         level += 1
