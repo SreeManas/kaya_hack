@@ -237,6 +237,75 @@ def _norm_ws(text: str) -> str:
     return _WS_RE.sub(" ", text).strip()
 
 
+_PHRASE_PART_RE = re.compile(r"[a-z0-9]+")
+_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\s*;\s*|\n+\s*[-*•]\s+")
+
+
+def _phrase_in_text(phrase: str, target: str) -> bool:
+    """Return True if phrase matches target by normalized substring or punctuation-tolerant boundary."""
+    p_norm = _norm_ws(phrase).lower()
+    t_norm = _norm_ws(target).lower()
+    if not p_norm or not t_norm:
+        return False
+    if p_norm in t_norm:
+        return True
+    parts = _PHRASE_PART_RE.findall(p_norm)
+    if not parts:
+        return False
+    pattern = r"(?<![a-z0-9])" + r"[\s.,'&/$€£¥%()\-–—]*".join(re.escape(part) for part in parts) + r"(?![a-z0-9])"
+    return re.search(pattern, t_norm) is not None
+
+
+def _split_evidence_clauses(text: str) -> list[str]:
+    parts = [part.strip() for part in _CLAUSE_SPLIT_RE.split(text.strip()) if part.strip()]
+    return parts if parts else [text.strip()]
+
+
+def _associate_attribute(
+    *,
+    label: str,
+    value: str,
+    ev_raw: str,
+    combined_text: str,
+    ev_clauses: Sequence[str],
+    claimed_nums: set[Decimal],
+    is_partial_page: bool,
+) -> tuple[VerificationStatus, str] | None:
+    """Verify an entity, period, or condition attribute against exact evidence_text first."""
+    in_evidence = _phrase_in_text(value, ev_raw)
+    if in_evidence:
+        if len(ev_clauses) > 1 and claimed_nums:
+            co_located = any(
+                _phrase_in_text(value, clause)
+                and claimed_nums.issubset({v for v, _, _ in _parse_decimal_candidates(clause)})
+                for clause in ev_clauses
+            )
+            if not co_located:
+                return (
+                    "unverified",
+                    f"Claimed {label} {value!r} and numerical value appear in separate sentences of evidence_text; association cannot be verified.",
+                )
+        return None
+
+    # Prefer evidence_text grounding: if present on page but not in quote, keep unverified.
+    if _phrase_in_text(value, combined_text):
+        return (
+            "unverified",
+            f"Claimed {label} {value!r} appears on source page but not within evidence_text; keeping unverified.",
+        )
+
+    if is_partial_page or _token_overlap_ratio(value, combined_text) >= 0.70:
+        return (
+            "unverified",
+            f"Claimed {label} {value!r} could not be confirmed within evidence_text; keeping unverified.",
+        )
+
+    return (
+        "rejected",
+        f"Claimed {label} {value!r} does not appear on source page.",
+    )
+
+
 def _canonical_unit(raw: str | None) -> str | None:
     if raw is None or not raw.strip():
         return None
@@ -466,26 +535,53 @@ def verify_fact_record(
             "Claimed evidence_text could not be grounded in the processed source page.",
         )
 
-    # Check qualitative entity / period grounding if supplied.
-    combined_norm = f"{page_norm} {' '.join(table_rows_norm)}"
+    # Check entity, period, and condition association cleanly within evidence_text first.
+    combined_text = f"{page.text}\n" + "\n".join(table_rows)
+    ev_clauses = _split_evidence_clauses(ev_raw)
+    claimed_assoc_nums = {v for v, _, _ in _parse_decimal_candidates(fact.raw_value)}
+    if fact.normalized_value and _canonical_unit(fact.unit) not in ("date", "period"):
+        parsed_norm = _parse_normalized_range(fact.normalized_value)
+        if parsed_norm is not None:
+            claimed_assoc_nums.update(parsed_norm)
+
     if fact.entity is not None:
-        ent_norm = _norm_ws(fact.entity).lower()
-        if ent_norm and ent_norm not in combined_norm:
-            return (
-                "rejected",
-                f"Claimed entity {fact.entity!r} does not appear on source page.",
-            )
+        assoc_res = _associate_attribute(
+            label="entity",
+            value=fact.entity,
+            ev_raw=ev_raw,
+            combined_text=combined_text,
+            ev_clauses=ev_clauses,
+            claimed_nums=claimed_assoc_nums,
+            is_partial_page=is_partial_page,
+        )
+        if assoc_res is not None:
+            return assoc_res
 
     if fact.period is not None:
-        per_norm = _norm_ws(fact.period).lower()
-        per_tokens = _WORD_TOKEN_RE.findall(per_norm)
-        if per_norm and per_norm not in combined_norm and (
-            not per_tokens or any(tok not in combined_norm for tok in per_tokens)
-        ):
-            return (
-                "rejected",
-                f"Claimed period {fact.period!r} could not be grounded on source page.",
-            )
+        assoc_res = _associate_attribute(
+            label="period",
+            value=fact.period,
+            ev_raw=ev_raw,
+            combined_text=combined_text,
+            ev_clauses=ev_clauses,
+            claimed_nums=claimed_assoc_nums,
+            is_partial_page=is_partial_page,
+        )
+        if assoc_res is not None:
+            return assoc_res
+
+    if fact.condition is not None:
+        cond_res = _associate_attribute(
+            label="condition",
+            value=fact.condition,
+            ev_raw=ev_raw,
+            combined_text=combined_text,
+            ev_clauses=ev_clauses,
+            claimed_nums=claimed_assoc_nums,
+            is_partial_page=is_partial_page,
+        )
+        if cond_res is not None:
+            return cond_res
 
     # Validate dates when unit indicates date or value is ISO date.
     ev_dates = _extract_dates(ev_raw)

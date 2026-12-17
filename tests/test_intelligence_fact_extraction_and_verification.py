@@ -771,3 +771,139 @@ def test_b3_failed_llm_extraction_error_handling(tmp_path: Path) -> None:
                 skip_failed_batches=True,
             )
         )
+
+
+def test_b31_evidence_association_entity_period_and_condition() -> None:
+    page = PageRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=1,
+        status="processed",
+        text=(
+            "- Acme Corp revenue was $100 million in FY2024 subject to audit review.\n"
+            "- Beta Ltd revenue was $200 million in FY2025.\n"
+            "Guidance note: discretionary capital expenditure remains subject to board approval."
+        ),
+        extraction_method="pymupdf",
+    )
+
+    # 1. Correct entity + numerical value + period + condition within evidence_text -> verified.
+    acme_ok = FactRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=1,
+        fact_id="f-acme-ok",
+        evidence_text="Acme Corp revenue was $100 million in FY2024 subject to audit review.",
+        raw_value="$100 million",
+        normalized_value="100000000",
+        unit="USD",
+        entity="Acme Corp",
+        period="FY2024",
+        condition="subject to audit review",
+        extraction_method="llm_financial_amount",
+    )
+    assert verify_fact_record(acme_ok, page)[0] == "verified"
+
+    beta_ok = FactRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=1,
+        fact_id="f-beta-ok",
+        evidence_text="Beta Ltd revenue was $200 million in FY2025.",
+        raw_value="$200 million",
+        normalized_value="200000000",
+        unit="USD",
+        entity="Beta Ltd",
+        period="FY2025",
+        extraction_method="llm_financial_amount",
+    )
+    assert verify_fact_record(beta_ok, page)[0] == "verified"
+
+    # 2. Wrong entity associated with otherwise valid numerical value -> MUST stay unverified.
+    beta_wrong_val = FactRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=1,
+        fact_id="f-beta-100m",
+        evidence_text="Acme Corp revenue was $100 million in FY2024 subject to audit review.",
+        raw_value="$100 million",
+        normalized_value="100000000",
+        unit="USD",
+        entity="Beta Ltd",
+        extraction_method="llm_financial_amount",
+    )
+    assert verify_fact_record(beta_wrong_val, page)[0] == "unverified"
+
+    # Even if two bullet sentences are copied together into one evidence_text, swapped entity + value stays unverified.
+    two_sentence_swap = FactRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=1,
+        fact_id="f-beta-two-sent",
+        evidence_text=(
+            "- Acme Corp revenue was $100 million in FY2024 subject to audit review.\n"
+            "- Beta Ltd revenue was $200 million in FY2025."
+        ),
+        raw_value="$100 million",
+        normalized_value="100000000",
+        unit="USD",
+        entity="Beta Ltd",
+        extraction_method="llm_financial_amount",
+    )
+    assert verify_fact_record(two_sentence_swap, page)[0] == "unverified"
+
+    # Non-existent entity absent from entire page -> rejected.
+    ghost_entity = acme_ok.model_copy(update={"fact_id": "f-ghost", "entity": "Gamma Holdings"})
+    assert verify_fact_record(ghost_entity, page)[0] == "rejected"
+
+    # 3. Ambiguous short evidence quote (entity only on header elsewhere on page) -> unverified, NOT rejected.
+    header_page = PageRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=2,
+        status="processed",
+        text="Acme Corp Annual Highlights\nRevenue was $100 million.",
+        extraction_method="pymupdf",
+    )
+    short_quote_fact = FactRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=2,
+        fact_id="f-short-quote",
+        evidence_text="Revenue was $100 million.",
+        raw_value="$100 million",
+        normalized_value="100000000",
+        unit="USD",
+        entity="Acme Corp",
+        extraction_method="llm_financial_amount",
+    )
+    assert verify_fact_record(short_quote_fact, header_page)[0] == "unverified"
+
+    # 4. Reporting period swaps across page vs nonexistent periods.
+    wrong_period = acme_ok.model_copy(update={"fact_id": "f-wrong-period", "period": "FY2025"})
+    assert verify_fact_record(wrong_period, page)[0] == "unverified"
+
+    fake_period = acme_ok.model_copy(update={"fact_id": "f-fake-period", "period": "FY2030"})
+    assert verify_fact_record(fake_period, page)[0] == "rejected"
+
+    # 5. Condition explicitly supported in quote vs ambiguous condition elsewhere on page vs absent.
+    ambiguous_cond = FactRecord(
+        collection_id="col-assoc",
+        document_id="doc-fin",
+        page_number=1,
+        fact_id="f-ambig-cond",
+        evidence_text="Beta Ltd revenue was $200 million in FY2025.",
+        raw_value="$200 million",
+        normalized_value="200000000",
+        unit="USD",
+        entity="Beta Ltd",
+        period="FY2025",
+        condition="subject to board approval",
+        extraction_method="llm_financial_amount",
+    )
+    assert verify_fact_record(ambiguous_cond, page)[0] == "unverified"
+
+    absent_cond = beta_ok.model_copy(
+        update={"fact_id": "f-absent-cond", "condition": "unless terminated by merger"}
+    )
+    assert verify_fact_record(absent_cond, page)[0] == "rejected"
