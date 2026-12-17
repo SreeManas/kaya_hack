@@ -65,6 +65,7 @@ from intelligence.llm_client import (
     OpenAIRetryExhaustedError,
     OpenAIStructuredOutputError,
 )
+from intelligence.numerical_analytics import analyze_numerical_facts
 from intelligence.schemas import (
     BM25SearchHit,
     CitationRef,
@@ -76,6 +77,12 @@ from intelligence.schemas import (
     DocumentDisplayInfo,
     DocumentSummary,
     IndexableUnit,
+    NumericalAnalyticsReport,
+    NumericalCoverageStats,
+    NumericalMetricSummary,
+    NumericalObservation,
+    NumericalOutlier,
+    NumericalTrend,
     QAResponse,
     RetrievalFilter,
     RetrievalResult,
@@ -214,6 +221,7 @@ __all__ = [
     "VerificationBatchResult",
     "VerificationOutcome",
     "VerificationStatus",
+    "analyze_numerical_facts",
     "build_or_load_bm25_index",
     "build_or_load_vector_index",
     "collection_bm25_index_dir",

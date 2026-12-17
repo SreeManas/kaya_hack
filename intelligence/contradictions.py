@@ -7,9 +7,12 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
+import tempfile
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, uuid5
 
@@ -286,9 +289,19 @@ def _norm_period(fact: FactRecord) -> str | None:
         raw = match.group(0) if match else None
     if raw is None or not raw.strip():
         return None
-    collapsed = re.sub(r"\s+", "", raw.strip().lower())
+    collapsed = re.sub(r"[\s\-_/]+", "", raw.strip().lower())
     collapsed = collapsed.replace("fiscalyear", "fy").replace("financialyear", "fy")
-    return collapsed
+    return collapsed or None
+
+
+def _periods_compatible(a: FactRecord, b: FactRecord) -> tuple[bool, bool]:
+    """Return (compatible, comparable_confirmed) for reporting periods."""
+    per_a = _norm_period(a)
+    per_b = _norm_period(b)
+    if per_a is not None and per_b is not None:
+        return (per_a == per_b), (per_a == per_b)
+    # Missing period is unknown, never an implicit shared period.
+    return True, False
 
 
 def _norm_condition(raw: str | None) -> str:
@@ -325,12 +338,12 @@ def _entities_compatible(a: FactRecord, b: FactRecord) -> tuple[bool, bool]:
     if ent_a is not None and ent_b is not None:
         return (ent_a == ent_b), (ent_a == ent_b)
     if ent_a is None and ent_b is None:
-        return True, True
+        return True, False
     named = ent_a or ent_b
     other_ev = (b.evidence_text if ent_a is not None else a.evidence_text).lower()
-    if named is not None and named in _norm_ws(other_ev):
+    if named is not None and re.search(rf"\b{re.escape(named)}\b", _norm_ws(other_ev)):
         return True, True
-    return False, False
+    return True, False
 
 
 def _canonical_unit_family(unit: str | None) -> tuple[str, Decimal] | None:
@@ -529,6 +542,27 @@ def _build_contradiction_item(
     )
 
 
+def _fact_state_digest_entry(fact: FactRecord) -> str:
+    """Return a deterministic canonical JSON representation of all contradiction-relevant fields."""
+    payload = {
+        "collection_id": fact.collection_id,
+        "document_id": fact.document_id,
+        "page_number": fact.page_number,
+        "fact_id": fact.fact_id,
+        "evidence_text": fact.evidence_text,
+        "raw_value": fact.raw_value,
+        "normalized_value": fact.normalized_value,
+        "unit": fact.unit,
+        "metric": fact.metric,
+        "entity": fact.entity,
+        "period": fact.period,
+        "condition": fact.condition,
+        "extraction_method": fact.extraction_method,
+        "verification_status": fact.verification_status,
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 async def detect_contradictions(
     reader: CollectionReader,
     store: IntelligenceStore,
@@ -539,6 +573,7 @@ async def detect_contradictions(
     force_rebuild: bool = False,
     pairs_per_batch: int = 8,
     max_chars_per_batch: int = 8000,
+    max_candidate_pairs: int = 5000,
     include_uncertain: bool = False,
     skip_failed_llm_batches: bool = False,
     model: str | None = None,
@@ -557,6 +592,8 @@ async def detect_contradictions(
         raise ValueError("pairs_per_batch must be a positive integer")
     if type(max_chars_per_batch) is not int or max_chars_per_batch < 300:
         raise ValueError("max_chars_per_batch must be an integer >= 300")
+    if type(max_candidate_pairs) is not int or max_candidate_pairs < 1:
+        raise ValueError("max_candidate_pairs must be a positive integer")
 
     corpus_fingerprint = compute_corpus_fingerprint(reader)
 
@@ -565,14 +602,14 @@ async def detect_contradictions(
     seen_fact_ids: set[str] = set()
     seen_content_idx: dict[tuple[str, int, str, str], int] = {}
     rejected_count = 0
-    state_entries: list[tuple[str, str]] = []
+    state_entries: list[str] = []
 
     for fact in store.iter_merged_facts(reader, document_id=document_id, include_rejected=True):
         if fact.collection_id != collection_id:
             raise ValueError(
                 f"Fact {fact.fact_id} belongs to {fact.collection_id!r}, expected {collection_id!r}"
             )
-        state_entries.append((fact.fact_id, fact.verification_status))
+        state_entries.append(_fact_state_digest_entry(fact))
         if fact.verification_status == "rejected":
             rejected_count += 1
             continue
@@ -598,8 +635,9 @@ async def detect_contradictions(
         comparable_facts.append(fact)
 
     state_hasher = hashlib.sha256()
-    for fid, fstatus in sorted(state_entries):
-        state_hasher.update(f"{fid}:{fstatus}\n".encode("utf-8"))
+    for entry_json in sorted(state_entries):
+        state_hasher.update(entry_json.encode("utf-8"))
+        state_hasher.update(b"\n")
     fact_state_digest = state_hasher.hexdigest()
 
     if document_id is None and not force_rebuild:
@@ -631,6 +669,16 @@ async def detect_contradictions(
     detected: list[ContradictionItem] = []
     seen_pairs: set[tuple[str, str]] = set()
     seen_semantic_signatures: set[tuple[str, str, str, str, str, str]] = set()
+    candidate_pairs_evaluated = 0
+    budget_exhausted = False
+
+    def _consume_pair_budget() -> bool:
+        nonlocal candidate_pairs_evaluated, budget_exhausted
+        if candidate_pairs_evaluated >= max_candidate_pairs:
+            budget_exhausted = True
+            return False
+        candidate_pairs_evaluated += 1
+        return True
 
     def _try_add(item: ContradictionItem) -> None:
         fid_a = item.side_a.fact_id or item.side_a.document_id
@@ -679,6 +727,8 @@ async def detect_contradictions(
 
     # Compare distinct value representatives inside each numeric bucket to avoid O(N^2) blowups.
     for (metric, unit_family, _period_key), entries in numeric_buckets.items():
+        if budget_exhausted:
+            break
         if len(entries) < 2:
             continue
         by_value: dict[tuple[Decimal, ...], FactRecord] = {}
@@ -690,19 +740,24 @@ async def detect_contradictions(
             continue
         distinct_items = list(by_value.items())
         for i in range(len(distinct_items)):
+            if budget_exhausted:
+                break
             vals_a, fact_a = distinct_items[i]
             for j in range(i + 1, len(distinct_items)):
+                if not _consume_pair_budget():
+                    break
                 vals_b, fact_b = distinct_items[j]
                 if not _ranges_conflict(vals_a, vals_b):
                     continue
                 if _norm_condition(fact_a.condition) != _norm_condition(fact_b.condition):
                     continue
-                ent_ok, _ = _entities_compatible(fact_a, fact_b)
+                ent_ok, ent_confirmed = _entities_compatible(fact_a, fact_b)
                 if not ent_ok:
                     continue
-                if not _basis_compatible(fact_a, fact_b):
+                per_ok, per_confirmed = _periods_compatible(fact_a, fact_b)
+                if not per_ok:
                     continue
-                if _norm_period(fact_a) != _norm_period(fact_b):
+                if not _basis_compatible(fact_a, fact_b):
                     continue
 
                 topic_label = f"{metric} ({fact_a.entity or fact_b.entity or unit_family})"
@@ -720,11 +775,14 @@ async def detect_contradictions(
                         fact_a=fact_a,
                         fact_b=fact_b,
                         verified_severity="high",
+                        uncertain=(not ent_confirmed or not per_confirmed),
                     )
                 )
 
     # 2. Temporal / deadline comparisons within same (metric, period).
     for (metric, _period_key), date_entries in date_buckets.items():
+        if budget_exhausted:
+            break
         if len(date_entries) < 2:
             continue
         by_date: dict[str, FactRecord] = {}
@@ -736,15 +794,22 @@ async def detect_contradictions(
             continue
         distinct_dates = list(by_date.items())
         for i in range(len(distinct_dates)):
+            if budget_exhausted:
+                break
             date_a, fact_a = distinct_dates[i]
             for j in range(i + 1, len(distinct_dates)):
+                if not _consume_pair_budget():
+                    break
                 date_b, fact_b = distinct_dates[j]
                 if date_a == date_b:
                     continue
                 if _norm_condition(fact_a.condition) != _norm_condition(fact_b.condition):
                     continue
-                ent_ok, _ = _entities_compatible(fact_a, fact_b)
+                ent_ok, ent_confirmed = _entities_compatible(fact_a, fact_b)
                 if not ent_ok:
+                    continue
+                per_ok, per_confirmed = _periods_compatible(fact_a, fact_b)
+                if not per_ok:
                     continue
                 if not _basis_compatible(fact_a, fact_b):
                     continue
@@ -762,6 +827,7 @@ async def detect_contradictions(
                         fact_a=fact_a,
                         fact_b=fact_b,
                         verified_severity="high",
+                        uncertain=(not ent_confirmed or not per_confirmed),
                     )
                 )
 
@@ -774,18 +840,25 @@ async def detect_contradictions(
         ob_by_entity.setdefault(_norm_entity(f.entity) or "", []).append(f)
 
     for ob_group in ob_by_entity.values():
+        if budget_exhausted:
+            break
         if len(ob_group) < 2:
             continue
         tokens_cache = {f.fact_id: _subject_tokens(f) for f in ob_group}
         polarity_cache = {f.fact_id: _obligation_polarity(f) for f in ob_group}
 
         for i in range(len(ob_group)):
+            if budget_exhausted:
+                break
             fact_a = ob_group[i]
             for j in range(i + 1, len(ob_group)):
+                if not _consume_pair_budget():
+                    break
                 fact_b = ob_group[j]
-                if _norm_period(fact_a) != _norm_period(fact_b):
+                per_ok, per_confirmed = _periods_compatible(fact_a, fact_b)
+                if not per_ok:
                     continue
-                ent_ok, _ = _entities_compatible(fact_a, fact_b)
+                ent_ok, ent_confirmed = _entities_compatible(fact_a, fact_b)
                 if not ent_ok:
                     continue
                 pair_id = (min(fact_a.fact_id, fact_b.fact_id), max(fact_a.fact_id, fact_b.fact_id))
@@ -811,16 +884,30 @@ async def detect_contradictions(
                             fact_a=fact_a,
                             fact_b=fact_b,
                             verified_severity="high",
+                            uncertain=(not ent_confirmed or not per_confirmed),
                         )
                     )
                 elif (
                     llm is not None
-                    and overlap >= 0.25
                     and fact_a.document_id != fact_b.document_id
                     and pair_id not in seen_ambiguous_ids
+                    and (
+                        (ent_confirmed and overlap >= 0.35)
+                        or (
+                            _norm_metric(fact_a.metric) is not None
+                            and _norm_metric(fact_a.metric) == _norm_metric(fact_b.metric)
+                            and overlap >= 0.35
+                        )
+                        or overlap >= 0.55
+                    )
                 ):
                     seen_ambiguous_ids.add(pair_id)
                     ambiguous_pairs.append((fact_a, fact_b))
+
+    if budget_exhausted:
+        warnings.append(
+            f"Candidate-pair budget ({max_candidate_pairs}) reached; contradiction analysis may be incomplete."
+        )
 
     # 4. Optional bounded LLM evaluation ONLY for ambiguous cross-document obligation/condition pairs.
     total_usage: TokenUsage | None = None

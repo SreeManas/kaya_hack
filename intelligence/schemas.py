@@ -349,3 +349,101 @@ class QAResponse(Contract):
                     f"expected {self.collection_id!r}"
                 )
         return self
+
+
+class NumericalObservation(Contract):
+    """Single numerical fact observation with full source provenance."""
+
+    fact_id: NonBlank
+    document_id: NonBlank
+    page_number: int = Field(ge=1)
+    raw_value: NonBlank
+    normalized_value: NonBlank
+    unit: str | None = None
+    evidence_text: NonBlank
+    verification_status: Literal["unverified", "verified", "rejected"]
+
+
+class NumericalMetricSummary(Contract):
+    """Aggregated statistics for a comparable (metric, entity, period, unit, basis, condition) group."""
+
+    collection_id: NonBlank
+    metric: NonBlank
+    entity: str | None = None
+    period: str | None = None
+    unit: NonBlank
+    basis_signature: str = ""
+    condition: str = ""
+    observation_count: int = Field(ge=1)
+    min_value: NonBlank
+    max_value: NonBlank
+    mean_value: NonBlank
+    median_value: NonBlank
+    sum_value: str | None = None
+    sum_omitted_reason: str | None = None
+    latest_value: str | None = None
+    verification_status: Literal["verified", "unverified", "mixed"]
+    observations: tuple[NumericalObservation, ...] = Field(min_length=1)
+
+
+class NumericalTrend(Contract):
+    """Period-over-period numerical comparison for a comparable series."""
+
+    collection_id: NonBlank
+    metric: NonBlank
+    entity: str | None = None
+    unit: NonBlank
+    basis_signature: str = ""
+    condition: str = ""
+    from_period: NonBlank
+    to_period: NonBlank
+    from_value: NonBlank
+    to_value: NonBlank
+    absolute_change: NonBlank
+    percentage_change: str | None = None
+    percentage_change_note: str | None = None
+    direction: Literal["increase", "decrease", "stable"]
+    verification_status: Literal["verified", "unverified", "mixed"]
+    supporting_observations: tuple[NumericalObservation, ...] = Field(min_length=2)
+
+
+class NumericalOutlier(Contract):
+    """Conservative statistical outlier observation (never proof of error)."""
+
+    collection_id: NonBlank
+    metric: NonBlank
+    entity: str | None = None
+    period: str | None = None
+    unit: NonBlank
+    method: NonBlank
+    observation: NumericalObservation
+    group_median: NonBlank
+    group_observation_count: int = Field(ge=4)
+    note: NonBlank
+
+
+class NumericalCoverageStats(Contract):
+    """Collection-level numerical coverage and exclusion counts."""
+
+    facts_considered: int = Field(ge=0)
+    rejected_excluded: int = Field(ge=0)
+    unverified_count: int = Field(ge=0)
+    non_comparable_excluded: int = Field(ge=0)
+    comparable_groups: int = Field(ge=0)
+    insufficient_data_groups: int = Field(ge=0)
+    trend_groups: int = Field(ge=0)
+    outliers_detected: int = Field(ge=0)
+
+
+class NumericalAnalyticsReport(Contract):
+    """Evidence-grounded numerical analytics report for a collection."""
+
+    collection_id: NonBlank
+    corpus_fingerprint: NonBlank
+    fact_state_digest: NonBlank
+    include_unverified: bool = True
+    metric_summaries: tuple[NumericalMetricSummary, ...] = ()
+    trends: tuple[NumericalTrend, ...] = ()
+    outliers: tuple[NumericalOutlier, ...] = ()
+    coverage: NumericalCoverageStats
+    warnings: tuple[str, ...] = ()

@@ -494,8 +494,8 @@ def test_b42_temporal_deadlines_obligations_rejected_unverified_and_duplicates(t
     assert set(by_kind.keys()) == {"temporal", "qualitative"}
 
     dl_item = by_kind["temporal"]
-    assert dl_item.status == "unverified_conflict"
-    assert dl_item.severity == "medium"
+    assert dl_item.status == "uncertain"
+    assert dl_item.severity == "low"
     assert "unverified fact" in dl_item.explanation.lower()
     assert {dl_item.side_a.page_number, dl_item.side_b.page_number} == {1, 4}
     assert "f-dl-rejected" not in {dl_item.side_a.fact_id, dl_item.side_b.fact_id}
@@ -525,8 +525,9 @@ def test_b42_temporal_deadlines_obligations_rejected_unverified_and_duplicates(t
     )
     refreshed = asyncio.run(detect_contradictions(reader, store, config))
     refreshed_dl = next(i for i in refreshed.items if i.kind == "temporal")
-    assert refreshed_dl.status == "verified_conflict"
-    assert refreshed_dl.severity == "high"
+    assert refreshed.fact_state_digest != report.fact_state_digest
+    assert refreshed_dl.status == "uncertain"
+    assert refreshed_dl.severity == "low"
 
 
 def test_b42_collection_isolation(tmp_path: Path) -> None:
@@ -783,3 +784,135 @@ def test_b42_llm_contextual_batching_ambiguous_failures_and_large_collection(
                 force_rebuild=True,
             )
         )
+
+
+def test_b421_entity_and_period_comparability_safeguards(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b421-comp"
+
+    t1 = "Acme Corp revenue was $100 million in FY 2024. Revenue was $50 million."
+    t2 = "Acme Corp revenue was $120 million in fiscal year 2024. Beta Ltd revenue was $120 million in FY2024. Revenue was $75 million."
+
+    facts_p1 = (
+        # Same explicit entity + equivalent period formatting -> verified_conflict
+        FactRecord(
+            collection_id=col, document_id="doc-1", page_number=1, fact_id="f-ent-1",
+            evidence_text="Acme Corp revenue was $100 million in FY 2024.",
+            raw_value="$100 million", normalized_value="100000000", unit="USD",
+            metric="revenue", entity="Acme Corp", period="FY 2024", extraction_method="deterministic",
+        ),
+        # Both entities & periods missing -> must be uncertain, NEVER verified_conflict
+        FactRecord(
+            collection_id=col, document_id="doc-1", page_number=1, fact_id="f-miss-1",
+            evidence_text="Revenue was $50 million.",
+            raw_value="$50 million", normalized_value="50000000", unit="USD",
+            metric="margin_x", entity=None, period=None, extraction_method="deterministic",
+        ),
+    )
+    facts_p2 = (
+        FactRecord(
+            collection_id=col, document_id="doc-2", page_number=1, fact_id="f-ent-2",
+            evidence_text="Acme Corp revenue was $120 million in fiscal year 2024.",
+            raw_value="$120 million", normalized_value="120000000", unit="USD",
+            metric="revenue", entity="Acme Corp", period="fiscal year 2024", extraction_method="deterministic",
+        ),
+        # Different explicit entity (Beta Ltd vs Acme Corp) -> must NOT conflict
+        FactRecord(
+            collection_id=col, document_id="doc-2", page_number=1, fact_id="f-beta-2",
+            evidence_text="Beta Ltd revenue was $130 million in FY2024.",
+            raw_value="$130 million", normalized_value="130000000", unit="USD",
+            metric="revenue", entity="Beta Ltd", period="FY2024", extraction_method="deterministic",
+        ),
+        FactRecord(
+            collection_id=col, document_id="doc-2", page_number=1, fact_id="f-miss-2",
+            evidence_text="Revenue was $75 million.",
+            raw_value="$75 million", normalized_value="75000000", unit="USD",
+            metric="margin_x", entity=None, period=None, extraction_method="deterministic",
+        ),
+    )
+
+    _seed_doc_page(repo, col, "doc-1", 1, t1, facts_p1)
+    _seed_doc_page(repo, col, "doc-2", 1, t2, facts_p2)
+    h1, h2 = compute_page_hash(t1), compute_page_hash(t2)
+    store.save_verifications(
+        col,
+        [
+            VerificationOutcome(collection_id=col, document_id="doc-1", page_number=1, fact_id=f.fact_id, status="verified", method="deterministic_check", rationale="OK", page_hash=h1)
+            for f in facts_p1
+        ]
+        + [
+            VerificationOutcome(collection_id=col, document_id="doc-2", page_number=1, fact_id=f.fact_id, status="verified", method="deterministic_check", rationale="OK", page_hash=h2)
+            for f in facts_p2
+        ],
+    )
+
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = asyncio.run(detect_contradictions(reader, store, config))
+
+    by_topic = {item.topic: item for item in report.items}
+    assert "revenue (Acme Corp)" in by_topic
+    assert by_topic["revenue (Acme Corp)"].status == "verified_conflict"
+    assert all("Beta Ltd" not in i.side_a.evidence_text and "Beta Ltd" not in i.side_b.evidence_text for i in report.items)
+    assert "margin_x (USD)" in by_topic
+    assert by_topic["margin_x (USD)"].status == "uncertain"
+
+
+def test_b421_cache_invalidation_on_fact_content_change(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b421-cache"
+
+    t1 = "Acme Corp revenue was $100 million."
+    t2 = "Acme Corp revenue was $120 million."
+    f1 = FactRecord(
+        collection_id=col, document_id="doc-1", page_number=1, fact_id="f-c1",
+        evidence_text=t1, raw_value="$100 million", normalized_value="100000000",
+        unit="USD", metric="revenue", entity="Acme Corp", period="2024", extraction_method="deterministic",
+    )
+    f2 = FactRecord(
+        collection_id=col, document_id="doc-2", page_number=1, fact_id="f-c2",
+        evidence_text=t2, raw_value="$120 million", normalized_value="120000000",
+        unit="USD", metric="revenue", entity="Acme Corp", period="2024", extraction_method="deterministic",
+    )
+    _seed_doc_page(repo, col, "doc-1", 1, t1, (f1,))
+    _seed_doc_page(repo, col, "doc-2", 1, t2, (f2,))
+
+    reader = SqliteCollectionReader(col, config=config.core)
+    report1 = asyncio.run(detect_contradictions(reader, store, config))
+    assert len(report1.items) == 1
+
+    # Change f2's raw_value while keeping the exact same fact_id and verification_status
+    f2_updated = FactRecord(
+        collection_id=col, document_id="doc-2", page_number=1, fact_id="f-c2",
+        evidence_text="Acme Corp revenue was $100 million.", raw_value="$100 million", normalized_value="100000000",
+        unit="USD", metric="revenue", entity="Acme Corp", period="2024", extraction_method="deterministic",
+    )
+    _seed_doc_page(repo, col, "doc-2", 1, t2, (f2_updated,))
+    report2 = asyncio.run(detect_contradictions(reader, store, config))
+    assert report2.fact_state_digest != report1.fact_state_digest
+    assert len(report2.items) == 0
+
+
+def test_b421_candidate_pair_budget_warning(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b421-budget"
+
+    facts = []
+    for idx in range(10):
+        facts.append(
+            FactRecord(
+                collection_id=col, document_id="doc-1", page_number=1, fact_id=f"f-b-{idx}",
+                evidence_text=f"Acme Corp revenue was ${100 + idx} million in 2024.",
+                raw_value=f"${100 + idx} million", normalized_value=str((100 + idx) * 1_000_000),
+                unit="USD", metric="revenue", entity="Acme Corp", period="2024", extraction_method="deterministic",
+            )
+        )
+    _seed_doc_page(repo, col, "doc-1", 1, "Budget test page", tuple(facts))
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = asyncio.run(detect_contradictions(reader, store, config, max_candidate_pairs=3))
+    assert any("Candidate-pair budget (3) reached" in w for w in report.warnings)
