@@ -484,20 +484,11 @@ async def _reduce_claims_hierarchically(
                     )
                 )
 
-            # Ensure any omitted source claims, citations, or fact IDs survive reduction.
-            represented_fids = {fid for c in next_level_claims for fid in c.fact_ids}
-            represented_cits = {cit for c in next_level_claims for cit in c.citations}
+            # Preserve every omitted source claim regardless of shared fact IDs or citations;
+            # exact text/status duplicates are coalesced by _dedup_summary_claims below.
             for idx, src in enumerate(batch):
-                if idx in covered_indices:
-                    continue
-                if (
-                    not src.fact_ids
-                    or any(fid not in represented_fids for fid in src.fact_ids)
-                    or any(cit not in represented_cits for cit in src.citations)
-                ):
+                if idx not in covered_indices:
                     next_level_claims.append(src)
-                    represented_fids.update(src.fact_ids)
-                    represented_cits.update(src.citations)
 
         reduced_dedup = _dedup_summary_claims(next_level_claims)
         # Preserve all claims cleanly without truncating if reduction fails to shrink.

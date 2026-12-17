@@ -16,6 +16,10 @@ from intelligence.bm25_index import (
     tokenize_query_for_bm25,
 )
 from intelligence.config import IntelligenceConfig
+from intelligence.contradictions import (
+    ContradictionDetectionError,
+    detect_contradictions,
+)
 from intelligence.embeddings import (
     KNOWN_EMBEDDING_DIMENSIONS,
     EmbeddedChunkBatch,
@@ -145,6 +149,7 @@ __all__ = [
     "CollectionSummaryReport",
     "CollectionUsageTotals",
     "ContradictionItem",
+    "ContradictionDetectionError",
     "ContradictionReport",
     "ContradictionSide",
     "ContextualFactResult",
@@ -214,6 +219,7 @@ __all__ = [
     "collection_bm25_index_dir",
     "collection_vector_index_dir",
     "compute_corpus_fingerprint",
+    "detect_contradictions",
     "extract_and_verify_facts",
     "extract_contextual_facts",
     "fetch_source_page",

@@ -924,3 +924,62 @@ def test_b411_non_shrinking_reduction_preserves_all_claims_citations_fact_ids_an
     combined_claim = next(cl for cl in reduced if "f-v" in cl.fact_ids)
     assert combined_claim.verification_status == "unverified"
     assert combined_claim.text.startswith("[Unverified]")
+
+
+def test_b412_shared_provenance_different_meanings_both_survive() -> None:
+    """Two semantically distinct claims sharing identical fact_id and citation must both survive."""
+    shared_cit = CitationRef(
+        collection_id="col-shared-prov",
+        document_id="doc-fin",
+        page_number=1,
+        quote="Revenue was $100M, up 12% year over year.",
+        fact_id="f-rev-shared",
+        verified_on_page=True,
+    )
+    claim_a = SummaryClaim(
+        text="Revenue was $100M.",
+        citations=(shared_cit,),
+        fact_ids=("f-rev-shared",),
+        verification_status="verified",
+    )
+    claim_b = SummaryClaim(
+        text="Revenue increased by 12%.",
+        citations=(shared_cit,),
+        fact_ids=("f-rev-shared",),
+        verification_status="verified",
+    )
+
+    # Mock LLM drops Claim B (index 1), returning only Claim A (index 0).
+    def _drop_claim_b_handler(op: str, prompt: str, schema: Any) -> Any:
+        return _ReduceClaimsResponse(
+            claims=(
+                _ReducedClaimDraft(
+                    text="Revenue was $100M.",
+                    source_claim_indices=(0,),
+                ),
+            )
+        )
+
+    reduced, _ = asyncio.run(
+        _reduce_claims_hierarchically(
+            claims=(claim_a, claim_b),
+            llm=_StubSummarizerLLM(_drop_claim_b_handler),  # type: ignore[arg-type]
+            collection_id="col-shared-prov",
+            operation="summarization_collection_reduce",
+            scope_label="shared provenance test",
+            target_max_claims=1,
+            reduce_batch_size=4,
+            max_chars_per_batch=8000,
+            model=None,
+            max_output_tokens=1000,
+            temperature=None,
+            always_reduce_once=True,
+        )
+    )
+
+    texts = {c.text for c in reduced}
+    assert texts == {"Revenue was $100M.", "Revenue increased by 12%."}
+    for cl in reduced:
+        assert cl.fact_ids == ("f-rev-shared",)
+        assert cl.citations == (shared_cit,)
+        assert cl.verification_status == "verified"

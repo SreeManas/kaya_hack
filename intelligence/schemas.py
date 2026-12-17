@@ -270,15 +270,17 @@ class ContradictionSide(Contract):
     unit: NonBlank | None = None
     period: NonBlank | None = None
     condition: NonBlank | None = None
+    verification_status: Literal["verified", "unverified"] = "unverified"
 
 
 class ContradictionItem(Contract):
-    """A verified conflict between two evidence-backed statements within a collection."""
+    """A conflict between two evidence-backed statements within a collection."""
 
     contradiction_id: NonBlank
     collection_id: NonBlank
     kind: Literal["numerical", "qualitative", "temporal", "condition"]
     severity: Literal["high", "medium", "low"]
+    status: Literal["verified_conflict", "unverified_conflict", "uncertain"] = "unverified_conflict"
     topic: NonBlank
     explanation: NonBlank
     side_a: ContradictionSide
@@ -288,6 +290,13 @@ class ContradictionItem(Contract):
     def validate_distinct_sides(self) -> Self:
         if self.side_a == self.side_b:
             raise ValueError("Contradiction sides must be distinct")
+        if self.status == "verified_conflict" and (
+            self.side_a.verification_status != "verified"
+            or self.side_b.verification_status != "verified"
+        ):
+            raise ValueError(
+                "Cannot mark ContradictionItem status='verified_conflict' when either side is unverified"
+            )
         return self
 
 
@@ -296,7 +305,9 @@ class ContradictionReport(Contract):
 
     collection_id: NonBlank
     corpus_fingerprint: NonBlank
+    fact_state_digest: NonBlank | None = None
     items: tuple[ContradictionItem, ...] = ()
+    warnings: tuple[NonBlank, ...] = ()
     usage: TokenUsage | None = None
 
     @model_validator(mode="after")
