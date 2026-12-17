@@ -920,3 +920,145 @@ def test_b5_fix2_conflict_must_disclose_all_values_and_conflict(tmp_path: Path) 
     )
     assert r5.status == "answered"
     assert len(r5.citations) == 2
+
+
+def test_b5_final_linked_fact_entity_loopholes(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-final-ent-loop"
+
+    page_text = (
+        "Acme Corp acquired Beta Ltd; revenue was $100 million.\n"
+        "Revenue was $300 million.\n"
+        "Beta Ltd revenue was $200 million."
+    )
+    f_multi_mention = FactRecord(
+        collection_id=col,
+        document_id="doc-1",
+        page_number=1,
+        fact_id="f-multi-ent",
+        evidence_text="Acme Corp acquired Beta Ltd; revenue was $100 million.",
+        raw_value="$100 million",
+        normalized_value="100000000",
+        unit="USD",
+        metric="revenue",
+        entity="Acme Corp",
+        extraction_method="deterministic",
+    )
+    f_missing_ent = FactRecord(
+        collection_id=col,
+        document_id="doc-1",
+        page_number=1,
+        fact_id="f-missing-ent",
+        evidence_text="Revenue was $300 million.",
+        raw_value="$300 million",
+        normalized_value="300000000",
+        unit="USD",
+        metric="revenue",
+        entity=None,
+        extraction_method="deterministic",
+    )
+    f_beta = FactRecord(
+        collection_id=col,
+        document_id="doc-1",
+        page_number=1,
+        fact_id="f-beta-ok",
+        evidence_text="Beta Ltd revenue was $200 million.",
+        raw_value="$200 million",
+        normalized_value="200000000",
+        unit="USD",
+        metric="revenue",
+        entity="Beta Ltd",
+        extraction_method="deterministic",
+    )
+    _seed_page(repo, col, "doc-1", 1, page_text, facts=(f_multi_mention, f_missing_ent, f_beta))
+    reader = SqliteCollectionReader(col, config=config.core)
+    res = RetrievalResult(
+        collection_id=col,
+        query="Acme Beta revenue",
+        corpus_fingerprint="fp-loop",
+        hits=(
+            RetrievedEvidence(
+                collection_id=col, document_id="doc-1", page_number=1, source_id="ch-1",
+                source_type="chunk", snippet=page_text, page_text=page_text, rrf_score=0.03,
+                page_status="processed", source_page_verified=True,
+            ),
+        ),
+    )
+
+    def _run(raw: _RawQAResponse) -> Any:
+        return asyncio.run(
+            answer_question(
+                reader, None, _StubLLM(lambda _p, **_kw: raw),
+                "What was revenue?", config, store=store, retrieval_result=res,
+            )
+        )
+
+    # 1. Linked fact has missing entity, claim names Acme Corp -> MUST reject
+    r_miss = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Acme Corp revenue was $300 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Acme Corp revenue was $300 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_missing_ent.evidence_text, fact_id="f-missing-ent"),),
+                ),
+            ),
+        )
+    )
+    assert r_miss.status == "insufficient_evidence"
+
+    # 2. Linked fact mentions Beta Ltd in evidence_text, but entity field is ONLY Acme Corp -> Beta claim MUST reject
+    r_mention = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Beta Ltd revenue was $100 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Beta Ltd revenue was $100 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_multi_mention.evidence_text, fact_id="f-multi-ent"),),
+                ),
+            ),
+        )
+    )
+    assert r_mention.status == "insufficient_evidence"
+
+    # 3. Multi-fact claim where missing-entity fact supplies $300M for Acme Corp -> MUST reject
+    r_multi_miss = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Acme Corp revenue was $300 million and Beta Ltd revenue was $200 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Acme Corp revenue was $300 million and Beta Ltd revenue was $200 million.",
+                    citations=(
+                        _RawQACitation(document_id="doc-1", page_number=1, quote=f_missing_ent.evidence_text, fact_id="f-missing-ent"),
+                        _RawQACitation(document_id="doc-1", page_number=1, quote=f_beta.evidence_text, fact_id="f-beta-ok"),
+                    ),
+                ),
+            ),
+        )
+    )
+    assert r_multi_miss.status == "insufficient_evidence"
+
+    # 4. Valid Acme ($100M via f-multi-ent) and Beta ($200M via f-beta-ok) claims pass cleanly
+    r_valid = _run(
+        _RawQAResponse(
+            status="answered",
+            answer="Acme Corp revenue was $100 million and Beta Ltd revenue was $200 million.",
+            claims=(
+                _RawQAClaim(
+                    text="Acme Corp revenue was $100 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_multi_mention.evidence_text, fact_id="f-multi-ent"),),
+                ),
+                _RawQAClaim(
+                    text="Beta Ltd revenue was $200 million.",
+                    citations=(_RawQACitation(document_id="doc-1", page_number=1, quote=f_beta.evidence_text, fact_id="f-beta-ok"),),
+                ),
+            ),
+        )
+    )
+    assert r_valid.status == "answered"
+    assert len(r_valid.citations) == 2

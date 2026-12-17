@@ -47,6 +47,13 @@ def test_b53_default_offline_benchmark_passes_and_is_repeatable(tmp_path: Path) 
     assert rep1.metrics == rep2.metrics
     assert rep1.failed_case_ids == rep2.failed_case_ids == ()
 
+    # Explicitly confirm eval-06 conflict case passed the strict conflict validator
+    eval06 = next(r for r in rep1.case_results if r.case_id == "eval-06-conflicting-values")
+    assert eval06.passed
+    assert eval06.response is not None
+    assert "conflict" in eval06.response.answer.lower()
+    assert "$15 million" in eval06.response.answer and "$18 million" in eval06.response.answer
+
 
 def test_b53_empty_dataset_and_metric_calculations_for_failures(tmp_path: Path) -> None:
     core = Config(

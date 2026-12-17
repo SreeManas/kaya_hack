@@ -59,6 +59,7 @@ _STOPWORDS = frozenset(
         "would", "will", "shall", "must", "may", "only", "also", "such", "than", "then",
         "page", "document", "according", "reported", "stated", "states", "based",
         "evidence", "unverified", "verified", "per", "under", "within", "between",
+        "whereas", "however", "meanwhile", "conversely", "moreover", "therefore",
     }
 )
 
@@ -263,6 +264,83 @@ def _split_evidence_units(texts: Sequence[str]) -> list[str]:
     return units
 
 
+_ORG_ENTITY_HINT_RE = re.compile(
+    r"\b(?:inc|corp|corporation|ltd|llc|llp|plc|co|company|group|holdings|bank|capital|partners|ventures|industries|systems|solutions|technologies|tech|energy|logistics|mining|robotics|cloud|bio)\b",
+    re.IGNORECASE,
+)
+
+
+def _entity_matches_explicit(ent: str, fact_entity: str) -> bool:
+    ent_norm = _norm_ws(ent).lower()
+    fact_norm = _norm_ws(fact_entity).lower()
+    return (
+        ent_norm == fact_norm
+        or _phrase_in_text(ent, fact_entity)
+        or _phrase_in_text(fact_entity, ent)
+    )
+
+
+def _fact_supports_entities(
+    clause: str,
+    fact: FactRecord,
+    clause_entities: Sequence[str],
+    known_entities: Iterable[str],
+) -> tuple[bool, str | None]:
+    """Check whether linked fact strictly supports the entity reference(s) in clause."""
+    if not clause_entities:
+        return True, None
+
+    known_norm = {_norm_ws(k).lower() for k in known_entities if k and k.strip()}
+
+    if fact.entity:
+        # At least one entity in the clause must explicitly match fact.entity.
+        matched_fact_ent = any(_entity_matches_explicit(ent, fact.entity) for ent in clause_entities)
+        if not matched_fact_ent:
+            return (
+                False,
+                f"Claimed entity {clause_entities[0]!r} does not match linked fact {fact.fact_id!r} entity {fact.entity!r}.",
+            )
+        # Reject if the clause names another distinct organization/known entity besides fact.entity,
+        # even if that other entity appears in fact.evidence_text.
+        for ent in clause_entities:
+            if _entity_matches_explicit(ent, fact.entity):
+                continue
+            ent_norm = _norm_ws(ent).lower()
+            is_distinct_entity = (ent_norm in known_norm) or bool(_ORG_ENTITY_HINT_RE.search(ent))
+            if is_distinct_entity:
+                return (
+                    False,
+                    f"Claimed entity {ent!r} does not match linked fact {fact.fact_id!r} entity {fact.entity!r}.",
+                )
+        return True, None
+
+    # Linked fact has NO explicit entity field:
+    # Do not accept an entity-specific numerical claim unless a single sentence in evidence_text
+    # unambiguously associates ONLY the claimed entity with the numeric value (no competing entities).
+    clause_nums = _non_year_decimals(clause, fact.evidence_text)
+    if not clause_nums:
+        return True, None
+
+    ev_clauses = _split_evidence_units([fact.evidence_text])
+    ev_entities_all = _extract_clause_entities(fact.evidence_text, known_entities)
+    # Require that fact.evidence_text does not mention competing entities and has unambiguous co-location.
+    matching_ev_units = [
+        unit
+        for unit in ev_clauses
+        if clause_nums.issubset({v for v, _, _ in _parse_decimal_candidates(unit)})
+        and any(_entity_matches_explicit(c_ent, ev_ent) for c_ent in clause_entities for ev_ent in _extract_clause_entities(unit, known_entities))
+    ]
+    if len(matching_ev_units) == 1:
+        unit_ents = _extract_clause_entities(matching_ev_units[0], known_entities)
+        if len(ev_entities_all) == 1 and len(unit_ents) == 1 and any(_entity_matches_explicit(c_ent, unit_ents[0]) for c_ent in clause_entities):
+            return True, None
+
+    return (
+        False,
+        f"Linked fact {fact.fact_id!r} has missing entity and cannot unambiguously support entity-specific claim for {clause_entities[0]!r}.",
+    )
+
+
 def _fact_supports_clause(
     clause: str,
     fact: FactRecord,
@@ -289,20 +367,9 @@ def _fact_supports_clause(
         return False, f"Claimed numeric value(s) {missing} are not supported by linked fact {fact.fact_id!r}."
 
     clause_entities = _extract_clause_entities(clause, known_entities)
-    if clause_entities and fact.entity:
-        fact_ent_norm = _norm_ws(fact.entity).lower()
-        for ent in clause_entities:
-            ent_norm = _norm_ws(ent).lower()
-            if ent_norm == fact_ent_norm:
-                continue
-            if _phrase_in_text(ent, fact.entity) or _phrase_in_text(fact.entity, ent):
-                continue
-            if _phrase_in_text(ent, fact.evidence_text):
-                continue
-            return (
-                False,
-                f"Claimed entity {ent!r} does not match linked fact {fact.fact_id!r} entity {fact.entity!r}.",
-            )
+    ent_ok, ent_reason = _fact_supports_entities(clause, fact, clause_entities, known_entities)
+    if not ent_ok:
+        return False, ent_reason
 
     if fact.period:
         fact_per_norm = re.sub(r"\s+", "", fact.period.strip().lower())
@@ -379,18 +446,16 @@ def _claim_supported_by_evidence(
                     if not ok:
                         return False, reason
                 else:
-                    # Multi-fact claim: every claimed numeric value must be supported by a matching linked fact.
+                    # Multi-fact claim: every claimed numeric value must be supported by a linked fact
+                    # that ALSO passes strict entity validation for the clause.
                     supported_nums: set[Decimal] = set()
+                    last_ent_reason: str | None = None
                     for lf in linked_facts:
-                        ent_ok = True
-                        if c_ents and lf.entity:
-                            ent_ok = any(
-                                _phrase_in_text(ent, lf.entity)
-                                or _phrase_in_text(lf.entity, ent)
-                                or _phrase_in_text(ent, lf.evidence_text)
-                                for ent in c_ents
-                            )
+                        ent_ok, ent_reason = _fact_supports_entities(
+                            c_clause, lf, c_ents, all_known
+                        )
                         if not ent_ok:
+                            last_ent_reason = ent_reason
                             continue
                         for src in (lf.raw_value, lf.evidence_text):
                             for v, _, _ in _parse_decimal_candidates(src):
@@ -401,20 +466,21 @@ def _claim_supported_by_evidence(
                             except Exception:
                                 pass
                     if not c_nums.issubset(supported_nums):
-                        _, reason = _fact_supports_clause(c_clause, linked_facts[0], all_known)
+                        if last_ent_reason is not None and not supported_nums:
+                            return False, last_ent_reason
+                        _, reason = _fact_supports_clause(
+                            c_clause, linked_facts[0], all_known, page_context=combined
+                        )
                         return False, reason
             elif c_ents:
                 ent_matched_fact = any(
-                    f.entity and (
-                        _phrase_in_text(ent, f.entity)
-                        or _phrase_in_text(f.entity, ent)
-                        or _phrase_in_text(ent, f.evidence_text)
-                    )
-                    for ent in c_ents
+                    _fact_supports_entities(c_clause, f, c_ents, all_known)[0]
                     for f in linked_facts
                 )
                 if not ent_matched_fact:
-                    _, reason = _fact_supports_clause(c_clause, linked_facts[0], all_known)
+                    _, reason = _fact_supports_clause(
+                        c_clause, linked_facts[0], all_known, page_context=combined
+                    )
                     return False, reason
     else:
         # 2. Without a linked fact_id: require entity and numeric value in the SAME supporting sentence/row/unit.

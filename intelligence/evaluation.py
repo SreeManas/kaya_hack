@@ -63,7 +63,7 @@ _SOURCE_HDR_RE = re.compile(
     r"^--- Source: doc=(?P<doc>[^,]+), page=(?P<page>\d+), source_id=\S+ \((?P<label>[^)]+)\) ---$"
 )
 _FACT_LINE_RE = re.compile(
-    r"^\s*\* \[(?P<status>VERIFIED|UNVERIFIED)\] fact_id=(?P<fid>\S+) \| value=(?P<val>.+?) \(.*?\) \| evidence=(?P<ev>.+)$"
+    r"^\s*\* \[(?P<status>VERIFIED|UNVERIFIED)\] fact_id=(?P<fid>\S+) \| value=(?P<val>.+?) \((?P<meta>.*?)\) \| evidence=(?P<ev>.+)$"
 )
 _STOPWORDS = frozenset(
     {
@@ -592,7 +592,7 @@ class OfflineMockQALLM:
         cur_doc: str | None = None
         cur_page = 1
         cur_label = ""
-        cur_facts: list[tuple[str, str, str]] = []
+        cur_facts: list[tuple[str, str, str, str, str]] = []
         cur_text_lines: list[str] = []
         in_page_text = False
 
@@ -621,11 +621,20 @@ class OfflineMockQALLM:
             else:
                 fm = _FACT_LINE_RE.match(line)
                 if fm:
-                    cur_facts.append((fm.group("status"), fm.group("fid"), fm.group("ev").strip("'\"")))
+                    cur_facts.append(
+                        (
+                            fm.group("status"),
+                            fm.group("fid"),
+                            fm.group("val").strip("'\""),
+                            fm.group("meta").strip(),
+                            fm.group("ev").strip("'\""),
+                        )
+                    )
         _flush()
 
         # Abstain cleanly on deferral/missing-answer phrasing like "deferred" without values.
         claims: list[_RawQAClaim] = []
+        matched_fact_meta: list[tuple[str, str]] = []
         for doc_id, page_num, _label, facts, page_text in blocks:
             text_lower = page_text.lower()
             if "deferred" in text_lower or not page_text:
@@ -639,11 +648,13 @@ class OfflineMockQALLM:
             fact_id: str | None = None
             is_verified = False
             quote = page_text.strip()
-            for fst, fid, fev in facts:
+            for fst, fid, fval, fmeta, fev in facts:
                 fact_id = fid
                 is_verified = fst == "VERIFIED"
                 if fev and fev in page_text:
                     quote = fev
+                if fmeta:
+                    matched_fact_meta.append((fmeta.lower(), fval.lower()))
                 break
 
             claims.append(
@@ -669,11 +680,33 @@ class OfflineMockQALLM:
                 missing_reason="No retrieved passage directly establishes the requested information.",
             )
         else:
-            raw = _RawQAResponse(
-                status="answered",
-                answer=" ".join(c.text for c in claims),
-                claims=tuple(claims),
-            )
+            has_conflict = False
+            vals_by_meta: dict[str, set[str]] = {}
+            for m_key, v_key in matched_fact_meta:
+                vals_by_meta.setdefault(m_key, set()).add(v_key)
+                if len(vals_by_meta[m_key]) >= 2:
+                    has_conflict = True
+                    break
+
+            if has_conflict and len(claims) >= 2:
+                combined_citations = tuple(c for cl in claims for c in cl.citations)
+                conflict_text = "Conflicting reports: " + "; whereas ".join(cl.text for cl in claims)
+                combined_claim = _RawQAClaim(
+                    text=conflict_text,
+                    citations=combined_citations,
+                    is_verified=all(cl.is_verified for cl in claims),
+                )
+                raw = _RawQAResponse(
+                    status="answered",
+                    answer=conflict_text,
+                    claims=(combined_claim,),
+                )
+            else:
+                raw = _RawQAResponse(
+                    status="answered",
+                    answer=" ".join(c.text for c in claims),
+                    claims=tuple(claims),
+                )
 
         return ChatGenerationResult(
             parsed=raw,
