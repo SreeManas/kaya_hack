@@ -121,6 +121,11 @@ from intelligence.store import (
     UnresolvedReservationsReport,
     list_collections,
 )
+from intelligence.summarization import (
+    SummarizationError,
+    summarize_collection,
+    summarize_document,
+)
 
 __all__ = [
     "ApiUsageEntry",
@@ -188,6 +193,7 @@ __all__ = [
     "RetrievalResult",
     "RetrievedEvidence",
     "StaleVectorIndexWriteError",
+    "SummarizationError",
     "SummaryClaim",
     "TokenUsage",
     "VECTOR_ACTIVE_POINTER_VERSION",
@@ -221,6 +227,8 @@ __all__ = [
     "retrieve_evidence",
     "search_bm25_index",
     "search_vector_index",
+    "summarize_collection",
+    "summarize_document",
     "tokenize_for_bm25",
     "tokenize_query_for_bm25",
     "verify_collection_facts",

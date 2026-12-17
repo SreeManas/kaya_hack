@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import ConfigDict, Field, model_validator
 
-from core.models import Contract, Count, NonBlank, PageNumber, PageSource
+from core.models import Contract, Count, FactRecord, NonBlank, PageNumber, PageSource
 from engines.coverage import CoverageSummary, ProcessingCoverage
 
 
@@ -162,14 +162,27 @@ class CitationRef(PageSource):
     """Explicit 1-based page citation paired with verbatim or normalized evidence."""
 
     quote: NonBlank
+    fact_id: NonBlank | None = None
     verified_on_page: bool = False
 
 
 class SummaryClaim(Contract):
-    """A single summarized claim backed by one or more page-level citations."""
+    """A single summarized claim backed by one or more page-level citations and fact IDs."""
 
     text: NonBlank
     citations: Annotated[tuple[CitationRef, ...], Field(min_length=1)]
+    fact_ids: tuple[NonBlank, ...] = ()
+    verification_status: Literal["verified", "unverified"] = "unverified"
+
+    @model_validator(mode="after")
+    def validate_claim_verification(self) -> Self:
+        if self.verification_status == "verified" and any(
+            not cit.verified_on_page for cit in self.citations
+        ):
+            raise ValueError(
+                "A SummaryClaim marked verified requires all citations to have verified_on_page=True"
+            )
+        return self
 
 
 class DocumentSummary(Contract):
@@ -179,6 +192,7 @@ class DocumentSummary(Contract):
     document_id: NonBlank
     display_name: NonBlank
     claims: tuple[SummaryClaim, ...] = ()
+    fact_ledger: tuple[FactRecord, ...] = ()
     coverage_note: str = ""
 
     @model_validator(mode="after")
@@ -190,6 +204,14 @@ class DocumentSummary(Contract):
                         f"Citation {(cit.collection_id, cit.document_id)} does not match document "
                         f"{(self.collection_id, self.document_id)}"
                     )
+        for fact in self.fact_ledger:
+            if fact.collection_id != self.collection_id or fact.document_id != self.document_id:
+                raise ValueError(
+                    f"Ledger fact {fact.fact_id} belongs to {(fact.collection_id, fact.document_id)!r}, "
+                    f"expected {(self.collection_id, self.document_id)!r}"
+                )
+            if fact.verification_status == "rejected":
+                raise ValueError(f"Rejected fact {fact.fact_id} cannot be included in fact_ledger")
         return self
 
 
@@ -201,6 +223,8 @@ class CollectionSummaryReport(Contract):
     coverage_summary: CoverageSummary
     executive_claims: tuple[SummaryClaim, ...] = ()
     documents: tuple[DocumentSummary, ...] = ()
+    fact_ledger: tuple[FactRecord, ...] = ()
+    warnings: tuple[NonBlank, ...] = ()
     usage: TokenUsage | None = None
 
     @property
@@ -222,6 +246,14 @@ class CollectionSummaryReport(Contract):
                     f"Document summary {doc.document_id} belongs to {doc.collection_id!r}, "
                     f"expected {self.collection_id!r}"
                 )
+        for fact in self.fact_ledger:
+            if fact.collection_id != self.collection_id:
+                raise ValueError(
+                    f"Ledger fact {fact.fact_id} belongs to {fact.collection_id!r}, "
+                    f"expected {self.collection_id!r}"
+                )
+            if fact.verification_status == "rejected":
+                raise ValueError(f"Rejected fact {fact.fact_id} cannot be included in fact_ledger")
         return self
 
 
