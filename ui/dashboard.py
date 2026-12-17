@@ -6,7 +6,7 @@ import asyncio
 import os
 import re
 import tempfile
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -104,6 +104,22 @@ def _render_overview(orch: LEDISOrchestrator, selected_col: str | None) -> None:
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
+def _stage_uploaded_pdfs(uploaded_files: Sequence[Any], tmp_root: Path) -> list[Path]:
+    """Stage each uploaded PDF into a unique slot directory while preserving its sanitized filename."""
+    paths: list[Path] = []
+    for idx, uf in enumerate(uploaded_files):
+        raw_name = Path(getattr(uf, "name", "") or f"doc_{idx}.pdf").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or f"doc_{idx}.pdf"
+        if not safe_name.lower().endswith(".pdf"):
+            safe_name = f"{safe_name}.pdf"
+        slot_dir = tmp_root / f"upload_{idx:04d}"
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        dest = slot_dir / safe_name
+        dest.write_bytes(uf.getvalue())
+        paths.append(dest)
+    return paths
+
+
 def _render_collections(orch: LEDISOrchestrator, selected_col: str | None) -> str | None:
     st.header("Document Collections")
 
@@ -120,12 +136,7 @@ def _render_collections(orch: LEDISOrchestrator, selected_col: str | None) -> st
                 st.warning("Select at least one PDF file before processing.")
             else:
                 with tempfile.TemporaryDirectory(prefix="ledis_upload_") as tmp_dir:
-                    paths: list[Path] = []
-                    for idx, uf in enumerate(uploaded_files):
-                        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(uf.name).name) or f"doc_{idx}.pdf"
-                        dest = Path(tmp_dir) / safe_name
-                        dest.write_bytes(uf.getvalue())
-                        paths.append(dest)
+                    paths = _stage_uploaded_pdfs(uploaded_files, Path(tmp_dir))
                     col_arg = new_col_id.strip() or None
                     try:
                         with st.spinner("Ingesting and extracting pages, tables, deterministic facts, and chunks..."):

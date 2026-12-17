@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
+import sqlite3
+import tempfile
+import threading
 from collections.abc import Iterable, Sequence
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -19,6 +25,7 @@ from intelligence.bm25_index import (
     BM25CollectionIndex,
     BM25IndexError,
     build_or_load_bm25_index,
+    collection_bm25_index_dir,
 )
 from intelligence.config import IntelligenceConfig
 from intelligence.contradictions import ContradictionDetectionError, detect_contradictions
@@ -41,6 +48,7 @@ from intelligence.vector_index import (
     VectorCollectionIndex,
     VectorIndexError,
     build_or_load_vector_index,
+    collection_vector_index_dir,
     compute_corpus_fingerprint,
 )
 from intelligence.verification import (
@@ -50,7 +58,71 @@ from intelligence.verification import (
 )
 from repository.sqlite import SqliteCollectionReader
 
+logger = logging.getLogger(__name__)
+
 StageStatus = Literal["pending", "running", "completed", "partial", "failed", "skipped"]
+
+_STAGE_LOCKS_GUARD = threading.Lock()
+_STAGE_LOCKS: dict[tuple[Path, str], threading.Lock] = {}
+
+
+def _get_collection_stage_lock(processed_dir: Path, collection_id: str) -> threading.Lock:
+    key = (processed_dir.resolve(), collection_id)
+    with _STAGE_LOCKS_GUARD:
+        lock = _STAGE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STAGE_LOCKS[key] = lock
+        return lock
+
+
+def _stat_token(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+def _wal_token(path: Path) -> tuple[bool, int, int]:
+    """Ignore zero-byte WAL files created transiently by read-only SQLite opens."""
+    try:
+        st = path.stat()
+        if st.st_size == 0:
+            return (False, 0, 0)
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+async def _close_resources_safely(
+    *,
+    sync_resources: Sequence[Any] = (),
+    async_resources: Sequence[Any] = (),
+    secret: str = "",
+) -> None:
+    """Best-effort independent cleanup for owned resources; never masks caller exceptions."""
+    for res in sync_resources:
+        if res is None:
+            continue
+        close_fn = getattr(res, "close", None)
+        if close_fn is None:
+            continue
+        try:
+            close_fn()
+        except Exception as exc:
+            logger.warning("Failed to close resource: %s", _redact_msg(f"{type(exc).__name__}: {exc}", secret))
+
+    for res in async_resources:
+        if res is None:
+            continue
+        aclose_fn = getattr(res, "aclose", None)
+        if aclose_fn is None:
+            continue
+        try:
+            await aclose_fn()
+        except Exception as exc:
+            logger.warning("Failed to async-close resource: %s", _redact_msg(f"{type(exc).__name__}: {exc}", secret))
 
 _SECRET_RE = re.compile(
     r"(sk-[A-Za-z0-9_\-]+|Bearer\s+\S+|api[_-]?key\s*[=:]\s*\S+)",
@@ -170,6 +242,8 @@ class LEDISOrchestrator:
         self._store = store or IntelligenceStore(self._config)
         self._injected_llm = llm_client
         self._injected_embedder = embedding_service
+        self._health_lock = threading.Lock()
+        self._health_cache: dict[str, tuple[tuple[Any, ...], IndexHealthStatus]] = {}
 
     @property
     def config(self) -> IntelligenceConfig:
@@ -246,24 +320,62 @@ class LEDISOrchestrator:
         )
 
     def _stage_state_path(self, collection_id: str) -> Path:
+        digest = hashlib.sha256(collection_id.encode("utf-8")).hexdigest()
+        return self._config.core.processed_dir / "stage_status" / f"{digest}.json"
+
+    def _legacy_stage_state_path(self, collection_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", collection_id)
         return self._config.core.processed_dir / "stage_status" / f"{safe}.json"
 
-    def get_run_state(self, collection_id: str) -> CollectionRunState | None:
-        path = self._stage_state_path(collection_id)
-        if not path.is_file():
-            return None
-        try:
-            return CollectionRunState.model_validate_json(path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
+    def _read_run_state_unlocked(self, collection_id: str) -> CollectionRunState | None:
+        primary = self._stage_state_path(collection_id)
+        for candidate in (primary, self._legacy_stage_state_path(collection_id)):
+            if not candidate.is_file():
+                continue
+            try:
+                loaded = CollectionRunState.model_validate_json(candidate.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if loaded.collection_id == collection_id:
+                return loaded
+        return None
 
-    def _save_run_state(self, state: CollectionRunState) -> None:
+    def get_run_state(self, collection_id: str) -> CollectionRunState | None:
+        lock = _get_collection_stage_lock(self._config.core.processed_dir, collection_id)
+        with lock:
+            return self._read_run_state_unlocked(collection_id)
+
+    def _save_run_state_unlocked(self, state: CollectionRunState) -> None:
         path = self._stage_state_path(state.collection_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(state.model_dump_json(indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        payload = state.model_dump_json(indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=f".{path.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    def _save_run_state(self, state: CollectionRunState) -> None:
+        lock = _get_collection_stage_lock(self._config.core.processed_dir, state.collection_id)
+        with lock:
+            self._save_run_state_unlocked(state)
 
     def _update_stage(
         self,
@@ -275,30 +387,32 @@ class LEDISOrchestrator:
         error_count: int = 0,
         warnings: Sequence[str] = (),
     ) -> CollectionRunState:
-        existing = self.get_run_state(collection_id)
-        stages = dict(existing.stages) if existing is not None else {}
-        now = _now_iso()
-        stages[stage] = StageState(
-            stage=stage,
-            status=status,
-            message=_redact_msg(message, self._secret_value()),
-            updated_at=now,
-            error_count=error_count,
-        )
-        merged_warnings = tuple(
-            dict.fromkeys(
-                list(existing.last_warnings if existing is not None else ())
-                + [_redact_msg(w, self._secret_value()) for w in warnings if w.strip()]
+        lock = _get_collection_stage_lock(self._config.core.processed_dir, collection_id)
+        with lock:
+            existing = self._read_run_state_unlocked(collection_id)
+            stages = dict(existing.stages) if existing is not None else {}
+            now = _now_iso()
+            stages[stage] = StageState(
+                stage=stage,
+                status=status,
+                message=_redact_msg(message, self._secret_value()),
+                updated_at=now,
+                error_count=error_count,
             )
-        )[-25:]
-        state = CollectionRunState(
-            collection_id=collection_id,
-            updated_at=now,
-            stages=stages,
-            last_warnings=merged_warnings,
-        )
-        self._save_run_state(state)
-        return state
+            merged_warnings = tuple(
+                dict.fromkeys(
+                    list(existing.last_warnings if existing is not None else ())
+                    + [_redact_msg(w, self._secret_value()) for w in warnings if w.strip()]
+                )
+            )[-25:]
+            state = CollectionRunState(
+                collection_id=collection_id,
+                updated_at=now,
+                stages=stages,
+                last_warnings=merged_warnings,
+            )
+            self._save_run_state_unlocked(state)
+            return state
 
     def list_collections(self) -> tuple[CollectionSummary, ...]:
         return store_list_collections(self._config)
@@ -306,7 +420,52 @@ class LEDISOrchestrator:
     def reader(self, collection_id: str) -> SqliteCollectionReader:
         return SqliteCollectionReader(collection_id, config=self._config.core)
 
-    def check_index_health(self, collection_id: str) -> IndexHealthStatus:
+    def _health_cache_token(self, collection_id: str) -> tuple[Any, ...]:
+        db_path = self._config.core.database_path
+        db_stat = _stat_token(db_path)
+        wal_stat = _wal_token(db_path.with_name(db_path.name + "-wal"))
+        chunk_sig: tuple[int, int, int] = (0, 0, 0)
+        if db_path.is_file():
+            try:
+                uri = f"file:{db_path.as_posix()}?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(LENGTH(text)), 0) FROM chunks WHERE collection_id = ?",
+                        (collection_id,),
+                    ).fetchone()
+                    if row is not None:
+                        chunk_sig = (int(row[0]), int(row[1]), int(row[2]))
+            except sqlite3.Error:
+                chunk_sig = (-1, -1, -1)
+
+        bm25_dir = collection_bm25_index_dir(self._config, collection_id)
+        bm25_db = bm25_dir / "bm25.sqlite3"
+        bm25_sig = (_stat_token(bm25_db), _wal_token(bm25_dir / "bm25.sqlite3-wal"))
+
+        vec_dir = collection_vector_index_dir(self._config, collection_id)
+        active_json_path = vec_dir / "active.json"
+        active_bytes: bytes | None = None
+        if active_json_path.is_file():
+            try:
+                active_bytes = active_json_path.read_bytes()
+            except OSError:
+                active_bytes = None
+        vec_sig = (
+            active_bytes,
+            _stat_token(vec_dir / "index.faiss"),
+            _stat_token(vec_dir / "metadata.json"),
+        )
+        return (db_stat, wal_stat, chunk_sig, bm25_sig, vec_sig)
+
+    def check_index_health(self, collection_id: str, *, use_cache: bool = True) -> IndexHealthStatus:
+        cache_token: tuple[Any, ...] | None = None
+        if use_cache:
+            cache_token = self._health_cache_token(collection_id)
+            with self._health_lock:
+                cached = self._health_cache.get(collection_id)
+                if cached is not None and cached[0] == cache_token:
+                    return cached[1]
+
         reader = self.reader(collection_id)
         fp = compute_corpus_fingerprint(reader)
         warnings: list[str] = []
@@ -343,7 +502,7 @@ class LEDISOrchestrator:
         except Exception:
             vec_ok = False
 
-        return IndexHealthStatus(
+        status = IndexHealthStatus(
             collection_id=collection_id,
             corpus_fingerprint=fp,
             bm25_available=bm25_ok,
@@ -354,6 +513,10 @@ class LEDISOrchestrator:
             vector_stale=vec_stale,
             warnings=tuple(warnings),
         )
+        post_token = self._health_cache_token(collection_id)
+        with self._health_lock:
+            self._health_cache[collection_id] = (post_token, status)
+        return status
 
     def get_collection_overview(self, collection_id: str) -> CollectionOverviewStats:
         reader = self.reader(collection_id)
@@ -481,21 +644,52 @@ class LEDISOrchestrator:
                 f"Collection has {cov.pages_failed} failed page(s); intelligence covers processed pages only."
             )
 
-        # Acquire optional LLM/embedding clients lazily; never leak keys and clean up reliably.
+        # Acquire optional LLM/embedding clients lazily inside try/finally so partial init cleans up cleanly.
         owned_llm: OpenAIClient | None = None
+        owned_embedder: OpenAIEmbeddingService | None = None
         active_llm: Any | None = self._injected_llm
         active_embedder: EmbeddingProvider | None = self._injected_embedder
 
-        if enable_llm and active_llm is None and self.has_llm_credentials():
-            owned_llm = OpenAIClient(self._config, store=self._store)
-            active_llm = owned_llm
-        if active_embedder is None and self.has_embedding_credentials():
-            try:
-                active_embedder = OpenAIEmbeddingService(self._config, store=self._store)
-            except OpenAIConfigurationError as exc:
-                warnings.append(f"Embedding service skipped: {_redact_msg(str(exc), self._secret_value())}")
-
         try:
+            if cov.pages_processed == 0:
+                skip_msg = "Skipped: collection has 0 processed pages."
+                warnings.append(skip_msg)
+                for st_name in (
+                    "fact_extraction_and_verification",
+                    "bm25_index",
+                    "vector_index",
+                    "summarization",
+                    "contradictions",
+                    "numerical_analytics",
+                ):
+                    self._update_stage(collection_id, st_name, "skipped", skip_msg)
+                run_state = self.get_run_state(collection_id) or CollectionRunState(
+                    collection_id=collection_id, updated_at=_now_iso()
+                )
+                return PipelineExecutionReport(
+                    collection_id=collection_id,
+                    pipeline_result=None,
+                    verification_result=None,
+                    contextual_facts_added=0,
+                    bm25_unit_count=0,
+                    vector_unit_count=0,
+                    summary_report=None,
+                    contradiction_report=None,
+                    numerical_report=None,
+                    run_state=run_state,
+                    warnings=tuple(dict.fromkeys(warnings)),
+                )
+
+            if enable_llm and active_llm is None and self.has_llm_credentials():
+                owned_llm = OpenAIClient(self._config, store=self._store)
+                active_llm = owned_llm
+            if active_embedder is None and self.has_embedding_credentials():
+                try:
+                    owned_embedder = OpenAIEmbeddingService(self._config, store=self._store)
+                    active_embedder = owned_embedder
+                except OpenAIConfigurationError as exc:
+                    warnings.append(f"Embedding service skipped: {_redact_msg(str(exc), self._secret_value())}")
+
             # Stage A: B3 Contextual Extraction (if LLM) & Deterministic Verification (always)
             if enable_llm and active_llm is not None:
                 self._update_stage(collection_id, "fact_extraction_and_verification", "running")
@@ -521,26 +715,50 @@ class LEDISOrchestrator:
                 except Exception as exc:
                     msg = _redact_msg(f"{type(exc).__name__}: {exc}", self._secret_value())
                     warnings.append(f"Contextual LLM extraction failed ({msg}); running deterministic verification.")
+                    try:
+                        verification_res = verify_collection_facts(
+                            reader, self._store, self._config, force_reverify=force_rebuild
+                        )
+                        self._update_stage(
+                            collection_id,
+                            "fact_extraction_and_verification",
+                            "partial",
+                            f"Contextual extraction failed; deterministic verification processed {verification_res.verified_count} verified facts.",
+                            error_count=1,
+                        )
+                    except Exception as ver_exc:
+                        ver_msg = _redact_msg(f"{type(ver_exc).__name__}: {ver_exc}", self._secret_value())
+                        warnings.append(
+                            f"Fallback deterministic verification also failed ({ver_msg}); continuing independent stages."
+                        )
+                        self._update_stage(
+                            collection_id,
+                            "fact_extraction_and_verification",
+                            "failed",
+                            f"Contextual extraction failed ({msg}); deterministic verification fallback failed ({ver_msg}).",
+                            error_count=2,
+                        )
+            else:
+                self._update_stage(collection_id, "fact_extraction_and_verification", "running")
+                try:
                     verification_res = verify_collection_facts(
                         reader, self._store, self._config, force_reverify=force_rebuild
                     )
+                    msg = (
+                        f"Deterministic verification only (LLM skipped): {verification_res.verified_count} verified, "
+                        f"{verification_res.unverified_count} unverified, {verification_res.rejected_count} rejected."
+                    )
+                    self._update_stage(collection_id, "fact_extraction_and_verification", "completed", msg)
+                except Exception as ver_exc:
+                    ver_msg = _redact_msg(f"{type(ver_exc).__name__}: {ver_exc}", self._secret_value())
+                    warnings.append(f"Deterministic verification failed: {ver_msg}")
                     self._update_stage(
                         collection_id,
                         "fact_extraction_and_verification",
-                        "partial",
-                        f"Contextual extraction failed; deterministic verification processed {verification_res.verified_count} verified facts.",
+                        "failed",
+                        ver_msg,
                         error_count=1,
                     )
-            else:
-                self._update_stage(collection_id, "fact_extraction_and_verification", "running")
-                verification_res = verify_collection_facts(
-                    reader, self._store, self._config, force_reverify=force_rebuild
-                )
-                msg = (
-                    f"Deterministic verification only (LLM skipped): {verification_res.verified_count} verified, "
-                    f"{verification_res.unverified_count} unverified, {verification_res.rejected_count} rejected."
-                )
-                self._update_stage(collection_id, "fact_extraction_and_verification", "completed", msg)
 
             # Stage B1: BM25 Keyword Index (always local, no API key)
             self._update_stage(collection_id, "bm25_index", "running")
@@ -674,8 +892,10 @@ class LEDISOrchestrator:
                 warnings=tuple(dict.fromkeys(warnings)),
             )
         finally:
-            if owned_llm is not None:
-                await owned_llm.aclose()
+            await _close_resources_safely(
+                async_resources=(owned_llm, owned_embedder),
+                secret=self._secret_value(),
+            )
 
     async def ask_question(
         self,
@@ -707,24 +927,26 @@ class LEDISOrchestrator:
         bm25: BM25CollectionIndex | None = None
         vidx: VectorCollectionIndex | None = None
         owned_llm: OpenAIClient | None = None
+        owned_embedder: OpenAIEmbeddingService | None = None
         active_llm: Any | None = self._injected_llm
         active_embedder: EmbeddingProvider | None = self._injected_embedder
-
-        if active_llm is None:
-            if not self.has_llm_credentials():
-                raise OpenAIConfigurationError(
-                    "OpenAI API key and model are required for Q&A synthesis."
-                )
-            owned_llm = OpenAIClient(self._config, store=self._store)
-            active_llm = owned_llm
-
-        if active_embedder is None and mode in ("hybrid", "vector") and self.has_embedding_credentials():
-            active_embedder = OpenAIEmbeddingService(self._config, store=self._store)
 
         effective_mode = mode
         extra_warnings: list[str] = []
 
         try:
+            if active_llm is None:
+                if not self.has_llm_credentials():
+                    raise OpenAIConfigurationError(
+                        "OpenAI API key and model are required for Q&A synthesis."
+                    )
+                owned_llm = OpenAIClient(self._config, store=self._store)
+                active_llm = owned_llm
+
+            if active_embedder is None and mode in ("hybrid", "vector") and self.has_embedding_credentials():
+                owned_embedder = OpenAIEmbeddingService(self._config, store=self._store)
+                active_embedder = owned_embedder
+
             if effective_mode in ("hybrid", "bm25"):
                 try:
                     bm25 = BM25CollectionIndex.load(self._config, collection_id)
@@ -790,12 +1012,11 @@ class LEDISOrchestrator:
                 )
             return resp
         finally:
-            if vidx is not None:
-                vidx.close()
-            if bm25 is not None:
-                bm25.close()
-            if owned_llm is not None:
-                await owned_llm.aclose()
+            await _close_resources_safely(
+                sync_resources=(vidx, bm25),
+                async_resources=(owned_llm, owned_embedder),
+                secret=self._secret_value(),
+            )
 
     def get_numerical_analytics(
         self,
