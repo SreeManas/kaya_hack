@@ -130,8 +130,10 @@ def test_b43_single_fact_and_summary_stats(tmp_path: Path) -> None:
     assert s.max_value == "400"
     assert s.mean_value == "250"
     assert s.median_value == "250"
-    assert s.sum_value == "1000"
-    assert s.latest_value == "250"
+    # Repeated cross-document revenue observations must not be summed; mean must never be latest_value.
+    assert s.sum_value is None
+    assert s.sum_omitted_reason is not None
+    assert s.latest_value is None
     assert s.verification_status == "unverified"
 
 
@@ -284,3 +286,126 @@ def test_b43_cache_invalidation_collection_isolation_and_limits(tmp_path: Path) 
     # Bounded max_facts limit warning
     rep_lim = analyze_numerical_facts(r_a, store, config, max_facts=1, force_rebuild=True)
     assert rep_lim.coverage.facts_considered == 1
+
+
+def test_b431_latest_value_never_uses_mean(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b431-latest"
+
+    # Single observation for 2024 -> latest_value is the actual observed value.
+    f_single = _fact(col, "doc-1", 1, "f-single", entity="SoloCo", period="2024", raw="$75", norm="75", unit="USD")
+    # Two distinct observations for 2024 -> latest_value MUST be None (never the mean 150).
+    f_m1 = _fact(col, "doc-1", 1, "f-m1", entity="MultiCo", period="2024", raw="$100", norm="100", unit="USD")
+    f_m2 = _fact(col, "doc-2", 1, "f-m2", entity="MultiCo", period="2024", raw="$200", norm="200", unit="USD")
+    _seed_doc_page(repo, col, "doc-1", 1, "Page 1", (f_single, f_m1))
+    _seed_doc_page(repo, col, "doc-2", 1, "Page 2", (f_m2,))
+
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = analyze_numerical_facts(reader, store, config)
+    by_entity = {s.entity: s for s in report.metric_summaries}
+    assert by_entity["soloco"].latest_value == "75"
+    assert by_entity["multico"].mean_value == "150"
+    assert by_entity["multico"].latest_value is None
+
+
+def test_b431_unknown_entities_never_aggregated_or_trended(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b431-unknown-ent"
+
+    f1 = _fact(col, "doc-1", 1, "f-u1", entity=None, period="2023", raw="$100", norm="100", unit="USD")
+    f2 = _fact(col, "doc-2", 1, "f-u2", entity=None, period="2024", raw="$300", norm="300", unit="USD")
+    f3 = _fact(col, "doc-3", 1, "f-u3", entity=None, period="2024", raw="$500", norm="500", unit="USD")
+    _seed_doc_page(repo, col, "doc-1", 1, f1.evidence_text, (f1,))
+    _seed_doc_page(repo, col, "doc-2", 1, f2.evidence_text, (f2,))
+    _seed_doc_page(repo, col, "doc-3", 1, f3.evidence_text, (f3,))
+
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = analyze_numerical_facts(reader, store, config)
+
+    # Each unknown-entity fact stays a singleton; none are averaged together or trended.
+    assert len(report.metric_summaries) == 3
+    assert all(s.observation_count == 1 for s in report.metric_summaries)
+    assert all(s.sum_value is None for s in report.metric_summaries)
+    assert report.trends == ()
+    assert any("lacked an explicit entity" in w for w in report.warnings)
+
+
+def test_b431_valid_sum_for_non_overlapping_components_only(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b431-sum"
+
+    # Distinct non-overlapping components on the SAME document and page -> sum IS valid.
+    f_seg1 = _fact(
+        col, "doc-1", 1, "f-seg1", entity="Acme Corp", period="2024",
+        raw="$60", norm="60", unit="USD",
+        evidence="Segment North America revenue was $60 in 2024.",
+    )
+    f_seg2 = _fact(
+        col, "doc-1", 1, "f-seg2", entity="Acme Corp", period="2024",
+        raw="$40", norm="40", unit="USD",
+        evidence="Segment Europe revenue was $40 in 2024.",
+    )
+    # Repeated Beta Corp revenue across two documents -> sum MUST be omitted.
+    f_rep1 = _fact(col, "doc-1", 2, "f-rep1", entity="Beta Corp", period="2024", raw="$100", norm="100", unit="USD")
+    f_rep2 = _fact(col, "doc-2", 1, "f-rep2", entity="Beta Corp", period="2024", raw="$100", norm="100", unit="USD")
+
+    _seed_doc_page(repo, col, "doc-1", 1, "Segment North America and Segment Europe", (f_seg1, f_seg2))
+    _seed_doc_page(repo, col, "doc-1", 2, f_rep1.evidence_text, (f_rep1,))
+    _seed_doc_page(repo, col, "doc-2", 1, f_rep2.evidence_text, (f_rep2,))
+
+    reader = SqliteCollectionReader(col, config=config.core)
+    report = analyze_numerical_facts(reader, store, config)
+    by_entity = {s.entity: s for s in report.metric_summaries}
+    assert by_entity["acme corp"].sum_value == "100"
+    assert by_entity["acme corp"].sum_omitted_reason is None
+    assert by_entity["beta corp"].sum_value is None
+    assert by_entity["beta corp"].sum_omitted_reason is not None
+
+
+def test_b431_bounded_processing_warnings_and_large_group_streaming(tmp_path: Path) -> None:
+    config = _make_config(tmp_path)
+    repo = SqliteRepository(config.core)
+    store = IntelligenceStore(config)
+    col = "col-b431-bounded"
+
+    # 300 facts in one group + cap max_observations_per_group=50 to test SQLite streaming stats & cap warnings.
+    facts = tuple(
+        _fact(
+            col,
+            "doc-1",
+            1,
+            f"f-large-{i:04d}",
+            entity="ScaleCo",
+            period="2024",
+            raw=f"${100 + (i % 5)}",
+            norm=str(100 + (i % 5)),
+            unit="USD",
+        )
+        for i in range(300)
+    )
+    _seed_doc_page(repo, col, "doc-1", 1, "Large page", facts)
+    reader = SqliteCollectionReader(col, config=config.core)
+
+    report = analyze_numerical_facts(
+        reader,
+        store,
+        config,
+        max_observations_per_group=50,
+    )
+    assert len(report.metric_summaries) == 1
+    s = report.metric_summaries[0]
+    assert s.observation_count == 300
+    assert len(s.observations) == 50
+    assert s.mean_value == "102"
+    assert s.median_value == "102"
+    assert any("provenance observation cap (50) reached" in w for w in report.warnings)
+
+    rep_lim = analyze_numerical_facts(reader, store, config, max_facts=10, force_rebuild=True)
+    assert rep_lim.coverage.facts_considered == 10
+    assert any("Fact limit (10) reached" in w for w in rep_lim.warnings)
